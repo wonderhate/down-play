@@ -18,12 +18,13 @@ from qfluentwidgets.common.style_sheet import updateStyleSheet
 from qfluentwidgets.components.dialog_box.mask_dialog_base import MaskDialogBase
 
 from app.config.cfg import CloseMode, cfg
-from app.config.constants import DONATE_URL, FEEDBACK_URL
+from app.config.constants import APP_NAME, DONATE_URL, FEEDBACK_URL
 from app.config.paths import APP_DATA_DIR
 from app.platform.desktop import raiseWindow, revealInFolder
 from app.services.task_draft import TaskDraft
 from app.i18n import toLocalizedError
 from app.models.task import TaskError, TaskOptions, TaskStatus
+from app.player.media import PLAYBACK_AVAILABLE
 from app.services.port_listener import PortListener
 from app.signal_bus import signalBus
 from app.services.update_service import UpdateState
@@ -119,6 +120,8 @@ class MainWindow(MSFluentWindow):
 
         self._pages: dict[str, QWidget] = {}
         self._progressToast = None
+        self._playerChromeMargins = None
+        self._isPlayerMaximized = False
         self._draft = TaskDraft(self._coroutineRunner, self._featureService, self._taskService.add)
         self.searchEdit = SearchLineEdit(self.titleBar)
 
@@ -128,7 +131,7 @@ class MainWindow(MSFluentWindow):
 
     def _initWidget(self) -> None:
         self.setWindowIcon(QIcon(":/image/logo.png"))
-        self.setWindowTitle("Ghost Downloader")
+        self.setWindowTitle(APP_NAME)
         self.setMinimumSize(960, 540)
         if sys.platform == "darwin" and cfg.backgroundEffect.value != "None":
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -144,6 +147,11 @@ class MainWindow(MSFluentWindow):
         self._dropOverlay = DropOverlay(self)
 
     def _initLayout(self) -> None:
+        if PLAYBACK_AVAILABLE:
+            self.navigationInterface.addItem(
+                routeKey="PlayerPage", icon=FluentIcon.PLAY, text=self.tr("播放任务"),
+                onClick=self.showPlayer, position=NavigationItemPosition.TOP,
+            )
         self.navigationInterface.addItem(
             routeKey="TaskPage", icon=FluentIcon.DOWNLOAD, text=self.tr("下载任务"),
             onClick=self.showTasks, position=NavigationItemPosition.TOP,
@@ -176,6 +184,50 @@ class MainWindow(MSFluentWindow):
             self._categoryService, self._speedMeter, self._plan, parent=self,
         ))
 
+    def showPlayer(self) -> None:
+        from app.view.pages.player_page import PlayerPage
+
+        def createPlayer():
+            player = PlayerPage(self)
+            player.fullscreenRequested.connect(self._setPlayerFullscreen)
+            return player
+
+        self._showPage("PlayerPage", createPlayer)
+
+    def _openDownloadedMedia(self, paths) -> None:
+        self.showPlayer()
+        self._pages["PlayerPage"].openPaths(paths)
+
+    def _setPlayerFullscreen(self, enabled: bool) -> None:
+        player = self._pages.get("PlayerPage")
+        if player is None or (enabled and self.stackedWidget.currentWidget() is not player):
+            return
+        if enabled:
+            self._isPlayerMaximized = self.isMaximized()
+            self._playerChromeMargins = self.hBoxLayout.contentsMargins()
+            self.navigationInterface.hide()
+            self.titleBar.hide()
+            self.hBoxLayout.setContentsMargins(0, 0, 0, 0)
+            self.showFullScreen()
+        elif self._playerChromeMargins is not None:
+            self.hBoxLayout.setContentsMargins(self._playerChromeMargins)
+            self._playerChromeMargins = None
+            self.navigationInterface.show()
+            self.titleBar.show()
+            if self._isPlayerMaximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
+        player.setFullscreen(enabled)
+
+    def _onPageChanged(self, index: int) -> None:
+        player = self._pages.get("PlayerPage")
+        if player is not None:
+            isPlayer = self.stackedWidget.widget(index) is player
+            if not isPlayer and self._playerChromeMargins is not None:
+                self._setPlayerFullscreen(False)
+            player.setActive(isPlayer)
+
     def showSettings(self) -> None:
         from app.view.pages.setting_page import SettingPage
         self._showPage("SettingPage", lambda: SettingPage(
@@ -200,6 +252,8 @@ class MainWindow(MSFluentWindow):
         page = self._pages.get(routeKey)
         if page is None:
             page = createPage()
+            if routeKey == "TaskPage" and PLAYBACK_AVAILABLE:
+                page.playRequested.connect(self._openDownloadedMedia)
             page.setObjectName(routeKey)
             # addSubInterface 会设这个属性，懒创建绕过了它；不设时每次切页都会重刷整个内容区的样式
             page.setProperty("isStackedTransparent", False)
@@ -240,6 +294,7 @@ class MainWindow(MSFluentWindow):
             self.searchEdit.selectAll()
 
     def _bind(self) -> None:
+        self.stackedWidget.currentChanged.connect(self._onPageChanged)
         self._draft.addFailed.connect(self.addTasks, owner=self)
         self._draft.parseFailed.connect(self._onDraftParseFailed, owner=self)
         cfg.themeChanged.connect(self._setTheme)
@@ -557,6 +612,11 @@ class MainWindow(MSFluentWindow):
             event.ignore()
             self._onCloseClicked()
             return
+        if self._playerChromeMargins is not None:
+            self._setPlayerFullscreen(False)
+        player = self._pages.get("PlayerPage")
+        if player is not None:
+            player.shutdown()
         if not self.isMaximized():
             geo = self.geometry()
             cfg.set(cfg.geometry, (geo.x(), geo.y(), geo.width(), geo.height()))

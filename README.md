@@ -1,3 +1,31 @@
+# Down Play
+
+Down Play 把基于 libmpv 的本地弹幕播放器嵌入 Ghost Downloader 3。一个窗口内可以管理下载，也可以播放已下载的视频。
+
+## 下载
+
+Windows x64 可用 [安装包](https://github.com/wonderhate/down-play/releases/download/v1.0.0/DownPlay-1.0.0-win-x64-setup.exe) 或 [便携版 ZIP](https://github.com/wonderhate/down-play/releases/download/v1.0.0/DownPlay-1.0.0-win-x64-portable.zip)。便携版完整解压后运行 `DownPlay.exe`，设置与任务保存在同目录下的 `DownPlay` 文件夹。安装版使用独立的 `DownPlay` 用户数据目录。
+
+## 播放与弹幕
+
+1. 在已完成的下载任务里点击打开按钮，视频会加入左栏的 **播放任务** 并开始播放。也可以在播放页打开或拖入本地视频，点击队列项目切换。
+2. 窗口右侧提供 **播放队列**、**弹幕设置**、**屏蔽**和**弹幕列表**。可实时调节显示范围、垂直位置、轨道数量及间距、字号、不透明度和速度，以及启用人像防挡、重复合并和屏蔽规则。
+3. 添加 B 站下载时可勾选 **弹幕 → XML**。同目录同名的弹幕会自动载入，优先选用 XML。也可以手动导入 ASS、JSON 或 Protobuf 弹幕。进度条上方会显示弹幕密度，双击弹幕列表中的条目可跳转到对应时间。
+4. 双击画面或按 `F` 进入全屏。底部按钮可打开队列和弹幕面板，光标静止 3 秒后控制区收起，移动光标重新显示，按 `Esc` 退出全屏。
+
+视频画面聚焦时，`Space` 播放或暂停，左右键跳转 5 秒，上下键调节音量，`M` 切换静音，`D` 切换弹幕。切到下载页暂停播放，切回后恢复之前正在播放的内容。
+
+播放器采用 GD3 风格，提供本地弹幕和播放控制。GD3 的功能包保留各自的下载选项。Down Play 的应用更新通过本仓库的 Releases 发布。
+
+## Windows x64 构建
+
+使用 PowerShell 7、`uv`、Visual Studio C++ 桌面工具与 CMake，以及 Inno Setup 7。在仓库根目录运行 `.\scripts\build-down-play.ps1`。脚本校验并下载固定版本的 libmpv 与人像模型，按 `uv.lock` 安装依赖，并在 `dist` 生成安装包、便携 ZIP 和 SHA-256 校验表。
+
+本项目保留 [Ghost Downloader 3](https://github.com/XiaoYouChR/Ghost-Downloader-3) 的源码及历史。参阅 [GPL-3.0](LICENSE) 和 [运行时许可证与来源](THIRD_PARTY.md)。
+
+<details>
+<summary>Ghost Downloader 3 上游项目说明</summary>
+
 <h4 align="right">
   <a href="README_zh.md">简体中文</a> | English
 </h4>
@@ -327,3 +355,5 @@ Copyright © 2023-2026 XiaoYouChR.
 [downloads-shield]: https://img.shields.io/github/downloads/XiaoYouChR/Ghost-Downloader-3/total?style=for-the-badge
 [atomgit-downloads-shield]: https://img.shields.io/badge/dynamic/xml?style=for-the-badge&label=AtomGit%20Downloads&color=red&url=https%3A%2F%2Fgitcode.com%2FXiaoYouChR%2FGhost-Downloader-3%2Fdownload%2Fbadge.svg&query=string%28%2F%2F*%5Blocal-name%28%29%3D%22span%22%20and%20contains%28%40class%2C%22download-num%22%29%5D%29
 [atomgit-downloads-url]: https://gitcode.com/XiaoYouChR/Ghost-Downloader-3/releases
+
+</details>

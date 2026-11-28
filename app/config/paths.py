@@ -7,6 +7,10 @@ from pathlib import Path
 
 from PySide6.QtCore import QStandardPaths
 
+from app.config.constants import APP_DATA_NAME
+
+IS_PACKAGED = "__compiled__" in globals() or getattr(sys, "frozen", False)
+
 EXECUTABLE_PATH = (
     Path(os.environ["APPIMAGE"]) if "APPIMAGE" in os.environ
     else Path(sys.argv[0]).resolve() if "__compiled__" in globals()
@@ -15,31 +19,27 @@ EXECUTABLE_PATH = (
 
 EXECUTABLE_DIR = (
     Path(sys.executable).resolve().parent
-    if "__compiled__" in globals()
+    if IS_PACKAGED
     else Path(".")
 )
 
 APP_DIR = EXECUTABLE_DIR.parent.parent if sys.platform == "darwin" else EXECUTABLE_DIR
 
+PORTABLE_DIR = EXECUTABLE_DIR / APP_DATA_NAME
 APP_DATA_DIR = (
-    EXECUTABLE_DIR / "GhostDownloader"
-    if (EXECUTABLE_DIR / "GhostDownloader").is_dir()
+    PORTABLE_DIR if PORTABLE_DIR.is_dir()
     else Path(QStandardPaths.writableLocation(
         QStandardPaths.StandardLocation.GenericDataLocation
-    )) / "GhostDownloader"
+    )) / APP_DATA_NAME
 )
-
-PORTABLE_DIR = EXECUTABLE_DIR / "GhostDownloader"
 
 SEED_FEATURES_DIR = EXECUTABLE_DIR / "features"
 FEATURES_DIR = (
-    SEED_FEATURES_DIR
-    if "__compiled__" not in globals()
-    else APP_DATA_DIR / "features"
+    APP_DATA_DIR / "features" if IS_PACKAGED else SEED_FEATURES_DIR
 )
 USER_DATA_DIR = Path(QStandardPaths.writableLocation(
     QStandardPaths.StandardLocation.GenericDataLocation
-)) / "GhostDownloader"
+)) / APP_DATA_NAME
 
 DOWNLOAD_DIR = Path(QStandardPaths.writableLocation(
     QStandardPaths.StandardLocation.DownloadLocation

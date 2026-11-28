@@ -111,8 +111,9 @@ class UpdateInfo:
 class UpdateService:
     changed = Signal(object)
 
-    def __init__(self, coroutineRunner: CoroutineRunner):
+    def __init__(self, coroutineRunner: CoroutineRunner, *, canUpdateApp: bool = True):
         self._coroutineRunner = coroutineRunner
+        self._canUpdateApp = canUpdateApp
         self._infos: dict[str, UpdateInfo] = {}
         self._versionsData: dict = {}
 
@@ -120,7 +121,7 @@ class UpdateService:
         return self._infos.get(targetId)
 
     def canSelfUpdate(self) -> bool:
-        if "__compiled__" not in globals() or not UPDATER_PATH.is_file():
+        if not self._canUpdateApp or "__compiled__" not in globals() or not UPDATER_PATH.is_file():
             return False
         if sys.platform != "linux":
             return True
@@ -169,7 +170,7 @@ class UpdateService:
 
         appData = data.get("app", {})
         latestVersion = appData.get("version", "")
-        if latestVersion and isNewer(VERSION, latestVersion):
+        if self._canUpdateApp and latestVersion and isNewer(VERSION, latestVersion):
             full = appData.get("full", {}).get(f"Android-{MACHINE_ARCH}") if IS_ANDROID else None
             if IS_ANDROID and not full:
                 self._emit("app", UpdateState.IDLE)

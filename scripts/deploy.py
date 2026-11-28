@@ -11,7 +11,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from app.config.constants import VERSION, BUILD_VERSION, YEAR, AUTHOR, DESKTOP_ID
+from app.config.constants import BUILD_VERSION, YEAR, AUTHOR, DESKTOP_ID
 
 MACOS_DOCUMENT_TYPES = [
     {"name": "种子文件", "extensions": ["torrent"], "icon": "torrent"},
@@ -265,15 +265,16 @@ def findPacks() -> list[Path]:
     )
 
 
-def copyPacks() -> None:
+def copyPacks(targetRoot: Path | None = None) -> None:
     packs = findPacks()
     if not packs:
         raise RuntimeError("No feature packs were found to copy.")
 
-    if sys.platform == "darwin":
-        targetRoot = Path("dist") / "Ghost-Downloader-3.app" / "Contents" / "MacOS" / "features"
-    else:
-        targetRoot = Path("dist") / "Ghost-Downloader-3.dist" / "features"
+    if targetRoot is None:
+        if sys.platform == "darwin":
+            targetRoot = Path("dist") / "Ghost-Downloader-3.app" / "Contents" / "MacOS" / "features"
+        else:
+            targetRoot = Path("dist") / "Ghost-Downloader-3.dist" / "features"
 
     if not targetRoot.parent.exists():
         raise FileNotFoundError(f"dist directory does not exist: {targetRoot.parent}")
@@ -282,7 +283,7 @@ def copyPacks() -> None:
         shutil.rmtree(targetRoot)
     targetRoot.mkdir(parents=True, exist_ok=True)
 
-    ignorePatterns = shutil.ignore_patterns("*.svg", "*.qrc")
+    ignorePatterns = shutil.ignore_patterns("*.svg", "*.qrc", "__pycache__")
     for source in packs:
         shutil.copytree(source, targetRoot / source.name, ignore=ignorePatterns)
 

@@ -18,8 +18,8 @@ from app.i18n import toLanguageText, toLocalizedError
 from app.models.task import toTaskError
 from app.services.port_listener import ListenStatus
 from app.config.constants import (
-    AUTHOR, AUTHOR_URL, CHROME_WEBSTORE_URL, EDGE_ADDONS_URL,
-    FEEDBACK_URL, FIREFOX_ADDONS_URL, VERSION, YEAR,
+    APP_NAME, APP_VERSION, AUTHOR, AUTHOR_URL, CHROME_WEBSTORE_URL, EDGE_ADDONS_URL,
+    FEEDBACK_URL, FIREFOX_ADDONS_URL, RELEASES_URL, VERSION,
 )
 from app.view.components.category_settings import CategoryRulesCard
 from app.view.components.setting_card_group import (
@@ -203,7 +203,7 @@ class SettingPage(QWidget):
         if sys.platform != "darwin":
             self.urlSchemeCard = SwitchSettingCard(
                 FluentIcon.LINK, self.tr("允许浏览器扩展唤醒"),
-                self.tr("浏览器扩展可通过 ghostdownloader:// 协议启动桌面端"),
+                self.tr("允许使用 downplay:// 协议启动桌面端"),
                 cfg.isUrlSchemeRegistered,
             )
             browserCards.append(self.urlSchemeCard)
@@ -297,7 +297,7 @@ class SettingPage(QWidget):
 
         self.autoRunCard = SwitchSettingCard(
             FluentIcon.VPN, self.tr("开机启动"),
-            self.tr("在系统启动时静默运行 Ghost Downloader"),
+            self.tr("在系统启动时静默运行 Down Play"),
             cfg.shouldRunAtLogin,
         )
         from app.config.paths import APP_DATA_DIR, isPortable
@@ -366,7 +366,7 @@ class SettingPage(QWidget):
         self.feedbackCard = PrimaryPushSettingCard(
             self.tr("提供反馈"), FluentIcon.FEEDBACK,
             self.tr("提供反馈"),
-            self.tr("通过提供反馈来帮助我们改进 Ghost Downloader，也可查看日志排查问题"),
+            self.tr("提交 Down Play 问题反馈，也可查看日志排查问题"),
         )
         self.openLogButton = PushButton(self.tr("查看日志"), self.feedbackCard)
         addCardWidget(self.feedbackCard, self.openLogButton, spacing=8)
@@ -376,13 +376,13 @@ class SettingPage(QWidget):
             self.tr("管理已安装的功能包"),
         )
         self.aboutCard = PrimaryPushSettingCard(
-            self.tr("检查更新"), FluentIcon.INFO, self.tr("关于"),
-            f"© Copyright {YEAR}, {AUTHOR}. Version {VERSION}",
+            self.tr("查看发布页"), FluentIcon.INFO, self.tr("关于"),
+            f"{APP_NAME} {APP_VERSION} · Ghost Downloader {VERSION}",
         )
 
         self.aboutGroup.addSettingCards([
-            SwitchSettingCard(FluentIcon.UPDATE, self.tr("在应用程序启动时检查更新"),
-                              self.tr("新版本将更稳定，并具有更多功能"),
+            SwitchSettingCard(FluentIcon.UPDATE, self.tr("启动时检查下载功能包更新"),
+                              self.tr("检查已安装的下载功能包是否有新版本"),
                               cfg.shouldCheckUpdateAtStartup),
             self.aboutCard,
             self.packInfoCard,
@@ -586,25 +586,7 @@ class SettingPage(QWidget):
         dialog.deleteLater()
 
     def _onAboutCardClicked(self) -> None:
-        from app.services.update_service import UpdateState
-
-        InfoBar.info(self.tr("检查更新"), self.tr("正在检查更新..."),
-                     duration=1500, position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window())
-
-        def onChecked(info):
-            if info.targetId != "app" or info.state not in (UpdateState.AVAILABLE, UpdateState.IDLE):
-                return
-            self._updateService.changed.disconnect(onChecked)
-            if info.state == UpdateState.IDLE:
-                if info.error is not None:
-                    InfoBar.error(self.tr("检查更新失败"), self.tr("无法获取最新版本信息"),
-                                  duration=3000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window())
-                else:
-                    InfoBar.success(self.tr("当前已是最新版本"), "",
-                                    duration=3000, position=InfoBarPosition.BOTTOM_RIGHT, parent=self.window())
-
-        self._updateService.changed.connect(onChecked, owner=self)
-        self._updateService.check()
+        QDesktopServices.openUrl(QUrl(RELEASES_URL))
 
     def _onOpenLogClicked(self) -> None:
         from app.config.paths import APP_DATA_DIR

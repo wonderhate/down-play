@@ -682,7 +682,7 @@ class AdvancedOptionsPage(QWidget):
             )
             self.urlSchemeCard = OptionCard(
                 FluentIcon.GLOBE, self.tr("允许浏览器扩展唤醒"),
-                self.tr("浏览器扩展可通过 ghostdownloader:// 协议启动桌面端"),
+                self.tr("允许使用 downplay:// 协议启动桌面端"),
                 isChecked=cfg.isUrlSchemeRegistered.value, parent=self,
             )
         else:

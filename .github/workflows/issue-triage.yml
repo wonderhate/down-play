@@ -19,6 +19,7 @@ env:
 jobs:
   react:
     if: >-
+      github.repository == 'XiaoYouChR/Ghost-Downloader-3' &&
       github.event_name == 'issue_comment' &&
       github.event.comment.user.login == github.repository_owner &&
       startsWith(github.event.comment.body, '/triage')
@@ -39,6 +40,7 @@ jobs:
 
   clear-needs-info:
     if: >-
+      github.repository == 'XiaoYouChR/Ghost-Downloader-3' &&
       github.event_name == 'issue_comment' &&
       github.event.issue.state == 'open' &&
       github.event.comment.user.login == github.event.issue.user.login &&
@@ -65,6 +67,7 @@ jobs:
 
   screen:
     if: >-
+      github.repository == 'XiaoYouChR/Ghost-Downloader-3' &&
       github.event_name == 'issues' &&
       github.event.issue.user.type != 'Bot'
     runs-on: ubuntu-24.04

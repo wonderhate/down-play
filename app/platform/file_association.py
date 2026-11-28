@@ -10,6 +10,7 @@ from loguru import logger
 
 from app.config.constants import DESKTOP_ID
 from app.config.paths import EXECUTABLE_DIR, EXECUTABLE_PATH
+from app.config.constants import APP_DATA_NAME, APP_NAME
 from app.platform.url_scheme import URL_SCHEME
 
 if sys.platform == "win32":
@@ -56,7 +57,7 @@ def _registerWindows(fileTypes: list[FileType]) -> None:
     for fileType in fileTypes:
         iconPath = str(EXECUTABLE_DIR / "app" / "assets" / "file_icons" / f"{fileType.icon}.ico").replace("/", "\\")
         for ext in fileType.extensions:
-            progId = f"GhostDownloader{ext}"
+            progId = f"{APP_DATA_NAME}{ext}"
             progIds.add(progId)
             for regPath, regValue in (
                 (rf"Software\Classes\{progId}", fileType.displayName),
@@ -73,13 +74,13 @@ def _registerWindows(fileTypes: list[FileType]) -> None:
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes") as classes:
         names = [winreg.EnumKey(classes, i) for i in range(winreg.QueryInfoKey(classes)[0])]
     for name in names:
-        if name.startswith("GhostDownloader.") and name not in progIds:
+        if name.startswith(f"{APP_DATA_NAME}.") and name not in progIds:
             _unregisterProgIdWindows(name)
     ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)
 
 
 def _unregisterProgIdWindows(progId: str) -> None:
-    ext = progId.removeprefix("GhostDownloader")
+    ext = progId.removeprefix(APP_DATA_NAME)
     regRoot = rf"Software\Classes\{progId}"
     for regPath in (rf"{regRoot}\shell\open\command", rf"{regRoot}\shell\open", rf"{regRoot}\shell",
                     rf"{regRoot}\DefaultIcon", regRoot):
@@ -106,7 +107,7 @@ def _registerUrlSchemeWindows(scheme: str) -> None:
     regRoot = rf"Software\Classes\{scheme}"
     command = f'"{EXECUTABLE_PATH}" "%1"'
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, regRoot) as key:
-        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, f"Ghost Downloader URL ({scheme})")
+        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, f"{APP_NAME} URL ({scheme})")
         winreg.SetValueEx(key, "URL Protocol", 0, winreg.REG_SZ, "")
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"{regRoot}\shell\open\command") as key:
         winreg.SetValueEx(key, "", 0, winreg.REG_SZ, command)

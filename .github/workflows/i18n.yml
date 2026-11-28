@@ -29,6 +29,7 @@ env:
 
 jobs:
   sync:
+    if: github.repository == 'XiaoYouChR/Ghost-Downloader-3'
     runs-on: ubuntu-24.04
     steps:
       - name: Mask API key

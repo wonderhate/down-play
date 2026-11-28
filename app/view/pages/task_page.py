@@ -4,7 +4,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, QSize, QThread, QTimer, QUrl
+from PySide6.QtCore import Qt, QSize, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QActionGroup, QColor, QCursor, QDesktopServices, QKeySequence, QPainter
 from PySide6.QtWidgets import QApplication, QGraphicsDropShadowEffect, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
@@ -128,6 +128,7 @@ class EmptyStatusWidget(QWidget):
 class TaskPage(QWidget):
     ROW_SPACING = 8
     VIEWPORT_BUFFER = 5
+    playRequested = Signal(object)
 
     def __init__(self, taskService, featureService, categoryService, speedMeter, plan=None, parent=None):
         super().__init__(parent)
@@ -859,7 +860,10 @@ class TaskPage(QWidget):
         self._refreshViewport()
 
     def _createCard(self, task: Task) -> TaskCard | None:
-        return self._featureService.taskCard(task, self.scrollWidget)
+        card = self._featureService.taskCard(task, self.scrollWidget)
+        if card is not None:
+            card.playRequested.connect(self.playRequested)
+        return card
 
     def _onTaskAdded(self, task: Task) -> None:
         self._refreshListTimer.start()

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-URL_SCHEME = "ghostdownloader"
+URL_SCHEME = "downplay"
+LAUNCH_SCHEMES = (URL_SCHEME, "ghostdownloader")
 
 
 def isLaunchUri(uri: str) -> bool:
-    return uri.startswith(f"{URL_SCHEME}://")
+    return uri.startswith(tuple(f"{scheme}://" for scheme in LAUNCH_SCHEMES))
 
 
 def isWakeUri(uri: str) -> bool:
-    return uri.rstrip("/") == f"{URL_SCHEME}://wake"
+    return uri.rstrip("/") in {f"{scheme}://wake" for scheme in LAUNCH_SCHEMES}

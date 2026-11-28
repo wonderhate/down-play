@@ -14,15 +14,15 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QObject, QSharedMemory
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
-from app.config.constants import DESKTOP_ID, DESKTOP_OBJECT_PATH
-from app.config.paths import EXECUTABLE_PATH
+from app.config.constants import APP_DATA_NAME, DESKTOP_ID, DESKTOP_OBJECT_PATH
+from app.config.paths import EXECUTABLE_PATH, IS_PACKAGED
 from app.platform.url_scheme import isWakeUri
 
 if TYPE_CHECKING:
     from app.platform.application import Application
 
 USER_ID = getpass.getuser() if sys.platform == "win32" else str(os.getuid())
-INSTANCE_NAME = f"GhostDownloader-{USER_ID}"
+INSTANCE_NAME = f"{APP_DATA_NAME}-{USER_ID}"
 
 
 @dataclass(frozen=True)
@@ -70,7 +70,7 @@ def fetchReply(argv: list[str], cwd: str) -> Reply | None:
 
 
 def create() -> subprocess.Popen:
-    program = [str(EXECUTABLE_PATH)] if "__compiled__" in globals() else [sys.executable, str(Path(sys.argv[0]).resolve())]
+    program = [str(EXECUTABLE_PATH)] if IS_PACKAGED else [sys.executable, str(Path(sys.argv[0]).resolve())]
     detach = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
               if sys.platform == "win32" else {"start_new_session": True})
     return subprocess.Popen([*program, "--silence"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

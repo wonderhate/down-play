@@ -57,6 +57,7 @@ permissions:
 
 jobs:
   test:
+    if: github.repository == 'XiaoYouChR/Ghost-Downloader-3'
     permissions:
       contents: read
     uses: ./.github/workflows/test.yml
@@ -833,7 +834,7 @@ jobs:
             dist/Ghost-Downloader-v${{ env.VERSION }}-Linux-${{ matrix.architecture }}.AppImage
 
   android-libtorrent:
-    if: ${{ github.event.inputs.build_target == 'android' || github.event.inputs.build_target == 'all' }}
+    if: github.repository == 'XiaoYouChR/Ghost-Downloader-3' && (inputs.build_target == 'android' || inputs.build_target == 'all')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -875,7 +876,7 @@ jobs:
           path: android/build-scripts/dist/libtorrent-*.whl
 
   android-wreq:
-    if: ${{ github.event.inputs.build_target == 'android' || github.event.inputs.build_target == 'all' }}
+    if: github.repository == 'XiaoYouChR/Ghost-Downloader-3' && (inputs.build_target == 'android' || inputs.build_target == 'all')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -903,7 +904,7 @@ jobs:
           path: android/build-scripts/dist/wreq-*.whl
 
   android-kelpie:
-    if: ${{ github.event.inputs.build_target == 'android' || github.event.inputs.build_target == 'all' }}
+    if: github.repository == 'XiaoYouChR/Ghost-Downloader-3' && (inputs.build_target == 'android' || inputs.build_target == 'all')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -935,7 +936,7 @@ jobs:
           path: android/app/src/main/jniLibs/arm64-v8a/libkelpie.so
 
   android-native-libs:
-    if: ${{ github.event.inputs.build_target == 'android' || github.event.inputs.build_target == 'all' }}
+    if: github.repository == 'XiaoYouChR/Ghost-Downloader-3' && (inputs.build_target == 'android' || inputs.build_target == 'all')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

@@ -4,6 +4,7 @@ import os
 import sys
 from pathlib import Path
 
+from app.config.constants import APP_DATA_NAME
 from app.config.paths import EXECUTABLE_PATH
 
 
@@ -25,10 +26,10 @@ def _setWindows(enabled: bool) -> None:
         0, winreg.KEY_WRITE,
     )
     if enabled:
-        winreg.SetValueEx(key, "GhostDownloader", 0, winreg.REG_SZ, f'"{EXECUTABLE_PATH}" --silence')
+        winreg.SetValueEx(key, APP_DATA_NAME, 0, winreg.REG_SZ, f'"{EXECUTABLE_PATH}" --silence')
     else:
         try:
-            winreg.DeleteValue(key, "GhostDownloader")
+            winreg.DeleteValue(key, APP_DATA_NAME)
         except FileNotFoundError:
             pass
     winreg.CloseKey(key)

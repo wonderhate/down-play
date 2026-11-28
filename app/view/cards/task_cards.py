@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QFileInfo, QPoint, QRect, QRectF, Signal, Qt, QT_TRANSLATE_NOOP as N
@@ -21,6 +22,7 @@ from app.checksum import ALGORITHMS, COMMON_ALGORITHMS
 from app.models.task import TaskStatus, SpecialFileSize
 from app.platform.desktop import openFile, revealInFolder
 from app.platform.filesystem import isExisting, isFolder
+from app.player.media import PLAYBACK_AVAILABLE, isVideo
 from app.view.components.labels import IconBodyLabel, IconStrongBodyLabel
 from app.view.components.category_settings import toCategoryName
 from app.i18n import toLocalizedError
@@ -150,6 +152,7 @@ class TaskCard(CardWidget):
     ROW_HEIGHT = 60
     selectionChanged = Signal(bool, bool)
     dragRequested = Signal(str)
+    playRequested = Signal(object)
 
     infoFields: list[FieldSpec] = [SPEED_FIELD, ETA_FIELD, SIZE_FIELD]
     nameFormats: dict[TaskStatus, Callable] = {}
@@ -257,7 +260,7 @@ class TaskCard(CardWidget):
     def _bind(self) -> None:
         self.toggleButton.clicked.connect(self._onToggleClicked)
         self.checksumButton.clicked.connect(self._onChecksumClicked)
-        self.openFileButton.clicked.connect(lambda: openFile(self._task.outputPath))
+        self.openFileButton.clicked.connect(self._openOutput)
         self.openFolderButton.clicked.connect(lambda: revealInFolder(self._task.outputPath))
         self.deleteButton.clicked.connect(self._onDeleteClicked)
         self.checkBox.clicked.connect(lambda checked: self.selectionChanged.emit(checked, False))
@@ -424,6 +427,23 @@ class TaskCard(CardWidget):
         from app.view.dialogs.task_drawer import TaskDrawer
         TaskDrawer(self._task, self._taskService, self._featureService, self._categoryService, self.window()).show()
 
+    def _videoOutputs(self) -> list[Path]:
+        task = self._task
+        if not PLAYBACK_AVAILABLE or task.status != TaskStatus.COMPLETED or not task.hasOutputFile:
+            return []
+        paths = (
+            [task.toFilePath(file.index) for file in task.files or () if file.selected]
+            if task.isOutputFolder else [Path(task.outputPath)]
+        )
+        return [path for path in paths if isVideo(path) and path.is_file()]
+
+    def _openOutput(self) -> None:
+        paths = self._videoOutputs()
+        if paths:
+            self.playRequested.emit(paths)
+        else:
+            openFile(self._task.outputPath)
+
     def setSelectionMode(self, enter: bool) -> None:
         self._isSelectionMode = enter
         self.checkBox.setVisible(enter)
@@ -445,6 +465,14 @@ class TaskCard(CardWidget):
         detail = Action(FluentIcon.INFO, self.tr("任务详情"), self)
         detail.triggered.connect(self._openDrawer)
         menu.addAction(detail)
+        media = self._videoOutputs()
+        if media:
+            play = Action(FluentIcon.PLAY, self.tr("在播放任务中打开"), self)
+            play.triggered.connect(lambda: self.playRequested.emit(media))
+            menu.addAction(play)
+            external = Action(FluentIcon.LINK, self.tr("用系统默认应用打开"), self)
+            external.triggered.connect(lambda: openFile(self._task.outputPath))
+            menu.addAction(external)
         if self._task.status == TaskStatus.RUNNING and canShowPopup():
             showProgress = Action(FluentIcon.BACK_TO_WINDOW, self.tr("在单独弹窗中显示下载进度"), self)
             showProgress.triggered.connect(lambda: signalBus.taskPopupRequested.emit(self._task))
@@ -525,7 +553,7 @@ class TaskCard(CardWidget):
         pos = e.position().toPoint()
         extend = bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         if not extend and self._matchNameText(pos):
-            openFile(self._task.outputPath)
+            self._openOutput()
         elif not extend and self._matchInfoText(pos):
             self._openDrawer()
         else:
@@ -535,7 +563,7 @@ class TaskCard(CardWidget):
     def mouseDoubleClickEvent(self, e) -> None:
         super().mouseDoubleClickEvent(e)
         if e.button() == Qt.MouseButton.LeftButton:
-            openFile(self._task.outputPath)
+            self._openOutput()
 
     def contextMenuEvent(self, e) -> None:
         menu = self.createContextMenu()

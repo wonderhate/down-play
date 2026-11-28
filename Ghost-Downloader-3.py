@@ -31,7 +31,7 @@ def setupEnvironment() -> None:
     sys.excepthook = _exceptionHook
 
     from app.config.cfg import cfg
-    from app.config.constants import VERSION
+    from app.config.constants import APP_NAME, APP_VERSION
     from app.platform.hidden_subprocess import setupHiddenSubprocess
     from qfluentwidgets import qconfig
 
@@ -61,7 +61,7 @@ def setupEnvironment() -> None:
         font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
         QApplication.setFont(font)
 
-    logger.info("Ghost Downloader v{} launched", VERSION)
+    logger.info("{} v{} launched", APP_NAME, APP_VERSION)
 
 
 def startApp(application: Application, primaryInstance: PrimaryInstance, isSilent: bool = False) -> None:
@@ -103,7 +103,7 @@ def startApp(application: Application, primaryInstance: PrimaryInstance, isSilen
 
     setupThemeColor(application)
 
-    updateService = UpdateService(coroutineRunner)
+    updateService = UpdateService(coroutineRunner, canUpdateApp=False)
 
     from app.services.plan import Plan
     plan = Plan(allCompleted=lambda: taskService.runningCount() == 0)

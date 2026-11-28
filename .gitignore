@@ -45,3 +45,7 @@ browser_extension/firefox/
 
 # Android 是独立的私有仓库
 /android/
+/runtime/
+/DownPlay/
+/config/config.json
+/.impeccable/review/
