@@ -9,6 +9,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from enum import StrEnum
 from shutil import move
+from threading import Lock
 
 from loguru import logger
 
@@ -52,11 +53,20 @@ class Placeholders:
     paths: list[Path]
 
 
+@dataclass(frozen=True)
+class TaskSnapshot:
+    sequence: int
+    lines: tuple[str, ...]
+
+
 class TaskStore:
     def __init__(self, deleteRecoverably: Callable[[Path], bool]):
         self._tasks: dict[str, Task] = {}
         self._loaded = False
         self._path = APP_DATA_DIR / "tasks.jsonl"
+        self._sequence = 0
+        self._savedSequence = 0
+        self._saveLock = Lock()
         self._deleteRecoverably = deleteRecoverably
         self._placeholders: dict[str, Placeholders] = {}
         self._taskByPlaceholder: dict[Path, Task] = {}
@@ -176,8 +186,12 @@ class TaskStore:
         return self._tasks
 
     def flush(self) -> None:
+        if (snapshot := self.snapshot()) is not None:
+            self.save(snapshot)
+
+    def snapshot(self) -> TaskSnapshot | None:
         if not self._loaded:
-            return
+            return None
 
         lines: list[str] = []
         for task in self._tasks.values():
@@ -185,15 +199,22 @@ class TaskStore:
                 lines.append(json.dumps(task.toDict(), ensure_ascii=False) + "\n")
             except Exception as e:
                 logger.opt(exception=e).error("failed to serialize task {}", task.taskId)
+        self._sequence += 1
+        return TaskSnapshot(self._sequence, tuple(lines))
 
-        tempFile = self._path.with_name(self._path.name + ".tmp")
-        try:
-            tempFile.parent.mkdir(parents=True, exist_ok=True)
-            with open(tempFile, "w", encoding="utf-8") as f:
-                f.writelines(lines)
-            tempFile.replace(self._path)
-        except Exception as e:
-            logger.opt(exception=e).error("failed to write tasks.jsonl")
+    def save(self, snapshot: TaskSnapshot) -> None:
+        with self._saveLock:
+            if snapshot.sequence <= self._savedSequence:
+                return
+            tempFile = self._path.with_name(self._path.name + ".tmp")
+            try:
+                tempFile.parent.mkdir(parents=True, exist_ok=True)
+                with open(tempFile, "w", encoding="utf-8") as f:
+                    f.writelines(snapshot.lines)
+                tempFile.replace(self._path)
+                self._savedSequence = snapshot.sequence
+            except OSError as e:
+                logger.opt(exception=e).error("failed to write tasks.jsonl")
 
     def loadSaved(self) -> list[Task]:
 
@@ -317,6 +338,8 @@ class TaskService:
         self._watchedPaths: dict[str, str] = {}
         self._fileWatcher.fileChanged.connect(self._onWatchedFileChanged)
         self._flushWorkId: str | None = None
+        self._saveWorkId: str | None = None
+        self._pendingSnapshot: TaskSnapshot | None = None
 
         cfg.maxTaskNum.valueChanged.connect(self._rebalance)
         cfg.shouldRemoveMissingTasks.valueChanged.connect(self._onShouldRemoveMissingTasksChanged)
@@ -559,6 +582,7 @@ class TaskService:
         if self._flushWorkId is not None:
             self._coroutineRunner.cancel(self._flushWorkId)
             self._flushWorkId = None
+        self._pendingSnapshot = None
         self._store.flush()
 
     def _flushSoon(self) -> None:
@@ -569,7 +593,24 @@ class TaskService:
 
     async def _debouncedFlush(self) -> None:
         await asyncio.sleep(0.2)
-        self._coroutineRunner.post(self.flush)
+        self._coroutineRunner.post(self._captureSnapshot)
+
+    def _captureSnapshot(self) -> None:
+        self._flushWorkId = None
+        self._pendingSnapshot = self._store.snapshot()
+        self._savePendingSnapshot()
+
+    def _savePendingSnapshot(self) -> None:
+        if self._pendingSnapshot is None or self._saveWorkId is not None:
+            return
+        snapshot, self._pendingSnapshot = self._pendingSnapshot, None
+        self._saveWorkId = self._coroutineRunner.submit(
+            asyncio.to_thread(self._store.save, snapshot), self._onSnapshotSaved, self._onSnapshotSaved,
+        )
+
+    def _onSnapshotSaved(self, _result) -> None:
+        self._saveWorkId = None
+        self._savePendingSnapshot()
 
     def _onFlushFailed(self, error) -> None:
         self._flushWorkId = None

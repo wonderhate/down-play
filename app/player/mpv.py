@@ -1,8 +1,10 @@
 from collections import deque
 from collections.abc import Iterator
+from concurrent.futures import Future
 import ctypes as c
 from pathlib import Path
 import os
+from threading import Thread
 from time import monotonic
 
 from PySide6.QtCore import Qt
@@ -13,6 +15,20 @@ from app.config.paths import EXECUTABLE_DIR
 
 def app_root():
     return EXECUTABLE_DIR.resolve()
+
+
+def startMpvWork(function, *args, **kwargs):
+    result = Future()
+
+    def run():
+        if result.set_running_or_notify_cancel():
+            try:
+                result.set_result(function(*args, **kwargs))
+            except Exception as error:
+                result.set_exception(error)
+
+    Thread(target=run, daemon=True, name="playback").start()
+    return result
 
 
 class Node(c.Structure):
@@ -111,14 +127,14 @@ class Mpv:
         self.properties = {}
         self.spareBitmaps = deque(maxlen=3)
         self.pendingBitmaps = {}
-        self.bitmapRequest = 0
+        self.nextRequest = 0
         try:
             options = {
                 "config": "no", "load-scripts": "no",
                 "input-terminal": "no", "input-vo-keyboard": "no", "input-builtin-bindings": "no",
                 "osc": "no", "sub-auto": "no", "sid": "no", "keep-open": "yes", "idle": "yes",
                 "input-builtin-drag-and-drop": "no", "autoload-files": "no",
-                "osd-level": "0", "volume-max": "100",
+                "osd-level": "0", "volume-max": "100", "clipboard-monitor": "no",
             }
             if window_id is None:
                 options.update({
@@ -146,7 +162,10 @@ class Mpv:
 
     def check(self, status, context):
         if status < 0:
-            raise MpvError(f"{context} · {self.dll.mpv_error_string(status).decode()}")
+            raise MpvError(f"{context} · {self.errorText(status)}")
+
+    def errorText(self, status):
+        return self.dll.mpv_error_string(status).decode()
 
     def close(self):
         if self.handle:
@@ -164,6 +183,22 @@ class Mpv:
         if required:
             self.check(result, commands[0])
         return result >= 0
+
+    def commandAsync(self, *commands, request=0, required=True):
+        result = self.dll.mpv_command_async(self.handle, request, self.arguments(commands))
+        if required:
+            self.check(result, commands[0])
+        return result >= 0
+
+    def loadAsync(self, path):
+        self.nextRequest += 1
+        self.commandAsync("loadfile", path, "replace", request=self.nextRequest)
+        return self.nextRequest
+
+    def setAsync(self, name, value):
+        if isinstance(value, bool):
+            value = "yes" if value else "no"
+        self.commandAsync("set", name, value, required=False)
 
     def get(self, name, default=None):
         node = Node()
@@ -183,7 +218,9 @@ class Mpv:
             self.check(status, name)
 
     def events(self, timeout=0) -> Iterator[tuple[int, object]]:
-        while self.handle:
+        for _ in range(128):
+            if not self.handle:
+                break
             event = self.dll.mpv_wait_event(self.handle, timeout).contents
             timeout = 0
             if not event.id:
@@ -196,9 +233,14 @@ class Mpv:
                 image = self.pendingBitmaps.pop(event.request, None)
                 if image is not None:
                     self.spareBitmaps.append(image)
+                elif event.request:
+                    result = decode(c.cast(event.data, c.POINTER(Node)).contents) if event.data else None
+                    yield event.id, (event.request, event.error, result)
+            elif event.id == 6 and event.data:
+                yield event.id, c.cast(event.data, c.POINTER(c.c_int64)).contents.value
             elif event.id == 7 and event.data:
                 end = c.cast(event.data, c.POINTER(EndFile)).contents
-                yield event.id, (end.reason, self.dll.mpv_error_string(end.error).decode(), end.entry_id)
+                yield event.id, (end.reason, self.errorText(end.error), end.entry_id)
             elif event.id == 22 and event.data:
                 prop = c.cast(event.data, c.POINTER(EventProperty)).contents
                 self.properties[prop.name.decode()] = decode(prop.data.contents) if prop.format == 6 else None
@@ -218,23 +260,20 @@ class Mpv:
     def bitmap(self, image, x, y):
         buffer = image.bits()
         address = c.addressof(c.c_ubyte.from_buffer(buffer))
-        commands = self.arguments((
+        self.nextRequest += 1
+        submitted = self.commandAsync(
             "overlay-add", 0, x, y, f"&{address}", 0, "bgra", image.width(), image.height(),
-            image.bytesPerLine(),
-        ))
-        self.bitmapRequest += 1
-        result = self.dll.mpv_command_async(self.handle, self.bitmapRequest, commands)
-        if result >= 0:
-            self.pendingBitmaps[self.bitmapRequest] = image
+            image.bytesPerLine(), request=self.nextRequest, required=False,
+        )
+        if submitted:
+            self.pendingBitmaps[self.nextRequest] = image
             self.overlay_visible = True
-        return result >= 0
+        return submitted
 
     def clear_bitmap(self):
         if self.overlay_visible:
-            if self.pendingBitmaps:
-                self.dll.mpv_wait_async_requests(self.handle)
-            self.command("overlay-remove", 0, required=False)
-            self.overlay_visible = False
+            if self.commandAsync("overlay-remove", 0, required=False):
+                self.overlay_visible = False
 
     def waitForFrame(self):
         deadline = monotonic() + 1.25

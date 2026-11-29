@@ -259,8 +259,10 @@ class FeatureService:
             finally:
                 event.set()
 
-        self._coroutineRunner.submit(deactivateAll())
-        event.wait()
+        workId = self._coroutineRunner.submit(deactivateAll())
+        if not event.wait(2):
+            logger.warning("Timed out while stopping feature packs")
+            self._coroutineRunner.cancel(workId)
 
 
 def matchParser(parser: TaskParser, options: TaskOptions) -> bool:

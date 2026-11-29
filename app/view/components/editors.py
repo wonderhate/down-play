@@ -4,8 +4,8 @@ from pathlib import Path
 from typing import Callable, Final
 
 from PySide6.QtCore import QPoint, QSize, Qt, Signal
-from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QSizePolicy, QWidget
+from PySide6.QtGui import QColor, QKeySequence
+from PySide6.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QSizePolicy, QWidget
 from qfluentwidgets import (
     Action, BodyLabel, CaptionLabel, FluentIcon, LineEdit, PlainTextEdit,
     RoundMenu, ToolTipFilter, TransparentToolButton,
@@ -20,8 +20,31 @@ class AutoSizingEdit(PlainTextEdit):
         super().__init__(parent)
         self._minimumVisibleLines = minimumVisibleLines
         self._maximumVisibleLines = maximumVisibleLines
+        self._pasteRevision = None
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self.document().blockCountChanged.connect(self.updateGeometry)
+        if clipboard := getattr(QApplication.instance(), "clipboardListener", None):
+            clipboard.textReady.connect(self._onPasteReady)
+
+    def keyPressEvent(self, event) -> None:
+        if not self.isReadOnly() and event.matches(QKeySequence.StandardKey.Paste):
+            self.paste()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def paste(self) -> None:
+        clipboard = getattr(QApplication.instance(), "clipboardListener", None)
+        if clipboard is None:
+            super().paste()
+        elif not self.isReadOnly():
+            self._pasteRevision = self.document().revision()
+            clipboard.requestText()
+
+    def _onPasteReady(self, text: str) -> None:
+        revision, self._pasteRevision = self._pasteRevision, None
+        if text and self.isVisible() and revision == self.document().revision() and not self.isReadOnly():
+            self.insertPlainText(text)
 
     def _sizeForLines(self, count: int) -> QSize:
         margins = self.contentsMargins()

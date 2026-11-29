@@ -86,6 +86,7 @@ class TaskDraftDialog(MessageBoxBase):
         self._isStandalone = False
         self._isClosing = False
         self._maskPress = None
+        self._shouldFillClipboard = False
         self.titleLabel = SubtitleLabel(self.tr("添加任务"), self)
         self.urlEdit = AutoSizingEdit(self)
         self.progressBar = IndeterminateProgressBar(self)
@@ -156,6 +157,8 @@ class TaskDraftDialog(MessageBoxBase):
         self.downloadButton.dropDownClicked.connect(lambda: self._accept(autoStart=False))
         self.batchButton.clicked.connect(self._onBatchClicked)
         self.importButton.clicked.connect(self._onImportClicked)
+        if clipboard := QApplication.instance().clipboardListener:
+            clipboard.textReady.connect(self._onClipboardTextReady)
 
     def showStandalone(self) -> None:
         from app.platform.desktop import raiseWindow
@@ -180,12 +183,9 @@ class TaskDraftDialog(MessageBoxBase):
 
         raiseWindow(self._standaloneWrapper)
 
-        if not self.urlEdit.toPlainText().strip():
-            urls = self._clipboardUrls()
-            if urls:
-                self.urlEdit.appendPlainText("\n".join(urls))
         self.urlEdit.setFocus()
         self.urlEdit.moveCursor(QTextCursor.MoveOperation.End)
+        self._requestClipboard()
 
     def showMask(self) -> None:
         if self.isActive:
@@ -203,15 +203,12 @@ class TaskDraftDialog(MessageBoxBase):
         self.setShadowEffect(60, (0, 10), QColor(0, 0, 0, 50))
         self.setMaskColor(QColor(0, 0, 0, 76))
 
-        if not self.urlEdit.toPlainText().strip():
-            urls = self._clipboardUrls()
-            if urls:
-                self.urlEdit.appendPlainText("\n".join(urls))
         self.urlEdit.setFocus()
         self.urlEdit.moveCursor(QTextCursor.MoveOperation.End)
 
         self.setWindowModality(Qt.WindowModality.WindowModal)
         self.open()
+        self._requestClipboard()
 
     def addUrls(self, urls: list[str]) -> None:
         if not urls:
@@ -239,6 +236,7 @@ class TaskDraftDialog(MessageBoxBase):
             return
         self._isClosing = True
         self._maskPress = None
+        self._shouldFillClipboard = False
         if code == QDialog.DialogCode.Accepted:
             self._draft.confirm(autoStart=autoStart)
             if self._draft.urls():
@@ -383,10 +381,21 @@ class TaskDraftDialog(MessageBoxBase):
             return []
         return [line.strip() for line in text.splitlines() if line.strip()]
 
-    def _clipboardUrls(self) -> list[str]:
-        text = QApplication.clipboard().text()
-        return [url for line in text.splitlines()
+    def _requestClipboard(self) -> None:
+        clipboard = QApplication.instance().clipboardListener
+        if clipboard is not None and not self.urlEdit.toPlainText().strip():
+            self._shouldFillClipboard = True
+            clipboard.requestText()
+
+    def _onClipboardTextReady(self, text: str) -> None:
+        shouldFill = self._shouldFillClipboard
+        self._shouldFillClipboard = False
+        if not shouldFill or not self.isActive or self._isClosing or self.urlEdit.toPlainText().strip():
+            return
+        urls = [url for line in text.splitlines()
                 if (url := line.strip()) and self._featureService.match(url)]
+        if urls:
+            self.urlEdit.appendPlainText("\n".join(urls))
 
     def _onBatchClicked(self) -> None:
         from app.view.dialogs.batch_url import BatchUrlDialog

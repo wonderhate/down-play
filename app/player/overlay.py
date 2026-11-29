@@ -461,12 +461,14 @@ class Overlay:
         self.surface.clear()
         self.mpv.clear_bitmap()
 
+    def detach(self):
+        self.clear()
+        self.surface.close()
+
     def close(self):
         self.blender.close()
         self.sprites.close()
         self.portrait.close()
-        self.clear()
-        self.surface.close()
 
     def hit(self, position, surface):
         if self.region is None:

@@ -5,7 +5,7 @@ from enum import Enum
 
 from PySide6.QtCore import QPoint, QRect, QRectF, QSize, QTimer, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import QApplication, QHBoxLayout, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QHBoxLayout, QMenu, QSystemTrayIcon
 from qfluentwidgets import (
     Action, FluentIcon, FluentIconBase, FluentStyleSheet, RoundMenu, Theme,
     getIconColor, isDarkTheme,
@@ -171,7 +171,7 @@ else:
 class SystemTrayIcon(QSystemTrayIcon):
     NAME = "Ghost Downloader"
 
-    def __init__(self, taskService, speedMeter, show, icon: QIcon, parent=None):
+    def __init__(self, taskService, speedMeter, show, quitApp, icon: QIcon, parent=None):
         super().__init__(icon, parent)
         self._taskService = taskService
         self._speedMeter = speedMeter
@@ -191,7 +191,7 @@ class SystemTrayIcon(QSystemTrayIcon):
                                     triggered=lambda: self._show().showSettings()))
         self._menu.addSeparator()
         self._menu.addAction(Action(FluentIcon.CLOSE, self.tr("退出程序"), self._menu,
-                                    triggered=QApplication.instance().quit))
+                                    triggered=quitApp))
         self.setContextMenu(self._menu)
         self.destroyed.connect(self._menu.deleteLater)
 

@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 USER_ID = getpass.getuser() if sys.platform == "win32" else str(os.getuid())
 INSTANCE_NAME = f"{APP_DATA_NAME}-{USER_ID}"
+GUI_REPLY_TIMEOUT = 3
 
 
 @dataclass(frozen=True)
@@ -59,9 +60,17 @@ def fetchReply(argv: list[str], cwd: str) -> Reply | None:
         ctypes.windll.user32.AllowSetForegroundWindow(-1)
     socket.write(json.dumps({"argv": argv, "cwd": cwd}).encode() + b"\n")
     socket.waitForBytesWritten(1000)
+    deadline = None if argv[:1] == ["ghd"] else time.monotonic() + GUI_REPLY_TIMEOUT
     data = b""
-    while socket.waitForReadyRead(-1):
+    while True:
         data += socket.readAll().data()
+        if b"\n" in data or socket.state() == QLocalSocket.LocalSocketState.UnconnectedState:
+            break
+        remaining = -1 if deadline is None else round((deadline - time.monotonic()) * 1000)
+        if (deadline is not None and remaining <= 0) or not socket.waitForReadyRead(remaining):
+            if socket.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+                return UNAVAILABLE
+            break
     try:
         reply = json.loads(data + socket.readAll().data())
         return Reply(reply["output"], reply["exitCode"])

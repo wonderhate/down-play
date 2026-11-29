@@ -3,8 +3,10 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable
 from functools import cached_property
+from time import monotonic
 from typing import TYPE_CHECKING
 
+from loguru import logger
 from PySide6.QtCore import QCoreApplication, QEvent, QRect, QUrl, QTimer, Qt
 from PySide6.QtGui import QColor, QIcon, QDesktopServices, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QVBoxLayout, QWidget
@@ -123,6 +125,10 @@ class MainWindow(MSFluentWindow):
         self._progressToast = None
         self._playerChromeMargins = None
         self._isPlayerMaximized = False
+        self._quitAfterClose = False
+        self._closeDeadline = 0.0
+        self._closeTimer = QTimer(self, singleShot=True, interval=40)
+        self._closeTimer.timeout.connect(self.close)
         self._normalTitle = None
         self._draft = TaskDraft(self._coroutineRunner, self._featureService, self._taskService.add)
         self.searchEdit = SearchLineEdit(self.titleBar)
@@ -247,7 +253,7 @@ class MainWindow(MSFluentWindow):
             isPlayer = self.stackedWidget.widget(index) is player
             if not isPlayer and self._playerChromeMargins is not None:
                 self._setPlayerFullscreen(False)
-            player.setActive(isPlayer)
+            player.setActive(isPlayer and self.isVisible())
             self._setPlayerChrome(player, isPlayer)
 
     def _setPlayerChrome(self, player, enabled: bool) -> None:
@@ -591,9 +597,15 @@ class MainWindow(MSFluentWindow):
                 cfg.set(cfg.closeMode, mode)
             dialog.deleteLater()
 
-        self.close()
         if mode == CloseMode.QUIT:
-            QApplication.quit()
+            self.requestQuit()
+        else:
+            self._saveGeometry()
+            self.hide()
+
+    def requestQuit(self) -> None:
+        self._quitAfterClose = True
+        self.close()
 
     def dragEnterEvent(self, event) -> None:
         if QApplication.instance().isFileDragActive:
@@ -648,12 +660,30 @@ class MainWindow(MSFluentWindow):
             self._setPlayerFullscreen(False)
         player = self._pages.get("PlayerPage")
         if player is not None:
-            player.shutdown()
+            job = player.shutdown()
+            if job is not None and not job.done():
+                if not self._closeDeadline:
+                    self._closeDeadline = monotonic() + 3
+                if monotonic() < self._closeDeadline:
+                    self.hide()
+                    self._closeTimer.start()
+                    event.ignore()
+                    return
+                logger.warning("Playback shutdown timed out")
+            elif job is not None and job.exception() is not None:
+                logger.error("Playback shutdown failed: {}", job.exception())
+        self._closeTimer.stop()
+        self._saveGeometry()
+        qrouter.unregister(self.stackedWidget)
+        event.accept()
+        if self._quitAfterClose:
+            app = QApplication.instance()
+            QTimer.singleShot(0, app, app.quit)
+
+    def _saveGeometry(self) -> None:
         if not self.isMaximized():
             geo = self.geometry()
             cfg.set(cfg.geometry, (geo.x(), geo.y(), geo.width(), geo.height()))
-        qrouter.unregister(self.stackedWidget)
-        event.accept()
 
     def setVisible(self, visible: bool) -> None:
         # 主窗口隐藏时 setGeometry 不传给原生窗口，事件循环一跑就被改回，所以在首次显示前设置
@@ -671,10 +701,19 @@ class MainWindow(MSFluentWindow):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        player = self._pages.get("PlayerPage")
+        if player is not None and not self._closeDeadline:
+            player.setActive(self.stackedWidget.currentWidget() is player)
         if self.searchEdit.isVisible():
             self._refreshSearchEditGeometry()
         if sys.platform == "darwin":
             self._refreshBackgroundEffect()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        player = self._pages.get("PlayerPage")
+        if player is not None:
+            player.setActive(False)
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)

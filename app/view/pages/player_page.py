@@ -24,7 +24,7 @@ from app.player.layout import Settings
 from app.player.media import (
     DANMAKU_FILTER, VIDEO_FILTER, commentKey, isVideo, loadComments, mediaKey, readJson,
 )
-from app.player.mpv import Mpv, MpvError
+from app.player.mpv import Mpv, MpvError, startMpvWork
 from app.player.overlay import Overlay
 from app.player.queue_view import QueueView
 from app.player.surface import VideoSurface
@@ -35,6 +35,7 @@ PROGRESS_MAX = 100_000
 QUEUE_TAB = 0
 DISPLAY_TAB = 1
 IDLE_TICK_MS = 25
+OPEN_TIMEOUT = 15
 
 
 class PlayerPage(QWidget):
@@ -50,11 +51,17 @@ class PlayerPage(QWidget):
         self._mediaPrefs = {}
         self._mediaPath: Path | None = None
         self._entryId = None
+        self._startedEntryId = None
+        self._loadRequest = 0
+        self._openDeadline = 0.0
+        self._restorePosition = False
+        self._openJob = None
+        self._shutdownJob = None
         self._ready = False
         self._isAtEnd = False
         self._isSeeking = False
         self._isActive = True
-        self._shouldResume = False
+        self._userPaused = False
         self._isFullscreen = False
         self._isSideOpen = self._store.value("sideOpen", True, type=bool)
         self._cursorPosition = QPoint()
@@ -403,7 +410,8 @@ class PlayerPage(QWidget):
         if self._mediaPath == path and self._ready:
             if self._isAtEnd:
                 self.seek(0)
-            self._mpv.set("pause", False)
+            self._userPaused = False
+            self._mpv.setAsync("pause", not self._isActive)
             return
 
         self.queue.invalidatePreview(path)
@@ -421,6 +429,11 @@ class PlayerPage(QWidget):
         self._comments = []
         self.panel.set_comments([])
         self._ready = self._isAtEnd = self._isSeeking = False
+        self._loadRequest = 0
+        self._entryId = None
+        self._openDeadline = monotonic() + OPEN_TIMEOUT
+        self._restorePosition = False
+        self._userPaused = False
         self._paused = True
         self._duration = self._position = 0.0
         self.progress.setActivity(())
@@ -436,26 +449,42 @@ class PlayerPage(QWidget):
         self._clock.reset()
         self._tickTimer.start(IDLE_TICK_MS)
 
+        if self._mpv is not None:
+            self._requestLoad()
+        elif self._openJob is None:
+            self._openJob = startMpvWork(
+                Mpv, int(self.surface.winId()), software=os.environ.get("DOWN_PLAY_SOFTWARE") == "1",
+            )
+
+    def _finishPlayerOpen(self):
+        if self._openJob is None or not self._openJob.done():
+            return
+        job, self._openJob = self._openJob, None
         try:
-            if self._mpv is None:
-                windowId = int(self.surface.winId())
-                self._mpv = Mpv(windowId, software=os.environ.get("DOWN_PLAY_SOFTWARE") == "1")
-                self._overlay = Overlay(self._mpv, windowId)
-                self._mpv.set("volume", self.volume.value())
-                self._mpv.set("mute", self._muted)
+            self._mpv = job.result()
+            self._overlay = Overlay(self._mpv, int(self.surface.winId()))
+            self._mpv.setAsync("volume", self.volume.value())
+            self._mpv.setAsync("mute", self._muted)
+            if self._openDeadline:
+                self._requestLoad()
+        except (MpvError, OSError) as error:
+            self._showError(str(error))
+
+    def _requestLoad(self):
+        try:
             self._overlay.clear()
             self._overlay.portrait.reset()
             self._refreshOverlay()
             self._mpv.last_log = ""
-            self._mpv.command("loadfile", str(path), "replace")
-            self._entryId = self._mpv.get("playlist/0/id")
-            self._mpv.set("pause", not self._isActive)
-        except (MpvError, OSError) as error:
+            self._loadRequest = self._mpv.loadAsync(str(self._mediaPath))
+            self._mpv.setAsync("pause", not self._isActive)
+        except MpvError as error:
             self._showError(str(error))
-            self._finishCommentsLoad()
 
     def _showError(self, detail):
         self._ready = False
+        self._loadRequest = 0
+        self._openDeadline = 0.0
         self._paused = True
         self._isSeeking = False
         if self._overlay is not None:
@@ -542,24 +571,31 @@ class PlayerPage(QWidget):
 
     def _tick(self):
         self._finishCommentsLoad()
+        self._finishPlayerOpen()
+        if self._openDeadline and monotonic() > self._openDeadline:
+            if self._mpv is not None:
+                self._mpv.commandAsync("stop", required=False)
+            self._showError(self.tr("打开视频超时。可重试或选择其他视频。"))
         if self._mpv is None:
             return
         for event, payload in self._mpv.events():
-            if event == 8 and self._mediaPath is not None:
-                current = self._mpv.get("path", "")
-                if current and os.path.normcase(current) == os.path.normcase(str(self._mediaPath)):
-                    self._ready = True
-                    self._duration = max(0, number(self._mpv.get("duration")))
-                    self._refreshMediaDetails()
-                    self._refreshActivity()
-                    self.stageLayout.setCurrentWidget(self.surface)
-                    if self._isActive:
-                        self.surface.setFocus(Qt.FocusReason.OtherFocusReason)
-                    position = number(self._mediaPrefs.get("position"))
-                    if 0.5 < position < self._duration - 1:
-                        self.seek(position)
-                    self._refreshTransport()
-            elif event == 7 and payload[0] == 4 and (self._entryId is None or payload[2] == self._entryId):
+            if event == 5 and payload[0] == self._loadRequest:
+                _, status, result = payload
+                if status < 0:
+                    self._showError(self._mpv.errorText(status))
+                else:
+                    self._entryId = result["playlist_entry_id"]
+            elif event == 6:
+                self._startedEntryId = payload
+            elif event == 8 and self._openDeadline and self._entryId is not None and self._startedEntryId == self._entryId:
+                self._ready = True
+                self._openDeadline = 0.0
+                self._restorePosition = True
+                self.stageLayout.setCurrentWidget(self.surface)
+                if self._isActive:
+                    self.surface.setFocus(Qt.FocusReason.OtherFocusReason)
+                self._refreshTransport()
+            elif event == 7 and payload[0] == 4 and self._loadRequest and payload[2] == self._entryId:
                 self._showError(self._mpv.last_log or payload[1])
             elif event in (17, 21):
                 self._overlay.invalidate()
@@ -571,6 +607,17 @@ class PlayerPage(QWidget):
         if not self._ready:
             return
         properties = self._mpv.properties
+        duration = max(0, number(properties.get("duration"), self._duration))
+        if duration != self._duration:
+            self._duration = duration
+            self._refreshMediaDetails()
+            self._refreshActivity()
+            self.progress.setEnabled(duration > 0)
+        if self._restorePosition and duration > 0:
+            self._restorePosition = False
+            position = number(self._mediaPrefs.get("position"))
+            if 0.5 < position < duration - 1:
+                self.seek(position)
         self._position = max(0, number(properties.get("time-pos"), self._position))
         self._rate = number(properties.get("speed"), 1)
         ended = bool(properties.get("eof-reached"))
@@ -590,7 +637,7 @@ class PlayerPage(QWidget):
         visible = self._isActive and self.isVisible() and not self.window().isMinimized()
         playing = visible and not (paused or seeking or properties.get("paused-for-cache"))
         fps = max(number(properties.get("estimated-vf-fps")), number(properties.get("container-fps")))
-        interval = IDLE_TICK_MS
+        interval = IDLE_TICK_MS if visible else 100
         if playing and self.settings.enabled and self.settings.opacity and self._overlay.timeline.comments:
             refresh = self.surface.screen().refreshRate()
             target = min(refresh if refresh > 1 else 60, max(60, 2 * fps * self._rate))
@@ -606,7 +653,6 @@ class PlayerPage(QWidget):
 
         if now - self._lastUpdate >= .1:
             self._lastUpdate = now
-            self._duration = max(0, number(properties.get("duration"), self._duration))
             speed = self.tr("倍速") if self._rate == 1 else f"{self._rate:g}×"
             if self.rateButton.text() != speed:
                 self.rateButton.setText(speed)
@@ -664,7 +710,7 @@ class PlayerPage(QWidget):
     def seek(self, seconds):
         if self._ready and self._duration > 0:
             timestamp = bounded(seconds, 0, self._duration)
-            self._mpv.command("seek", f"{timestamp:.3f}", "absolute+exact", required=False)
+            self._mpv.commandAsync("seek", f"{timestamp:.3f}", "absolute+exact", required=False)
             self._isAtEnd = False
             self._lastListTime = -1
             self._overlay.invalidate()
@@ -687,24 +733,25 @@ class PlayerPage(QWidget):
     def togglePause(self):
         if not self._ready:
             return
-        if self._mpv.get("eof-reached", False):
+        if self._isAtEnd:
             self.seek(0)
-            self._mpv.set("pause", False)
+            self._userPaused = False
         else:
-            self._mpv.command("cycle", "pause")
+            self._userPaused = not self._userPaused
+        self._mpv.setAsync("pause", self._userPaused)
 
     def _setVolume(self, volume):
         self._store.setValue("volume", volume)
         self._muted = False
         if self._mpv is not None:
-            self._mpv.set("volume", volume)
-            self._mpv.set("mute", False)
+            self._mpv.setAsync("volume", volume)
+            self._mpv.setAsync("mute", False)
         self._refreshVolume()
 
     def _toggleMute(self):
         self._muted = not self._muted
         if self._mpv is not None:
-            self._mpv.set("mute", self._muted)
+            self._mpv.setAsync("mute", self._muted)
         self._refreshVolume()
 
     def _refreshVolume(self):
@@ -766,7 +813,7 @@ class PlayerPage(QWidget):
             action = menu.addAction(f"{rate:g}×")
             action.setCheckable(True)
             action.setChecked(self._rate == rate)
-            action.triggered.connect(lambda checked=False, rate=rate: self._mpv.set("speed", rate))
+            action.triggered.connect(lambda checked=False, rate=rate: self._mpv.setAsync("speed", rate))
         menu.ensurePolished()
         menu.exec(self.rateButton.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
 
@@ -1048,13 +1095,8 @@ class PlayerPage(QWidget):
         else:
             self.volumeFlyout.hide()
         if self._mpv is not None:
-            if active:
-                if self._shouldResume:
-                    self._mpv.set("pause", False)
-                self._shouldResume = False
-            else:
-                self._shouldResume = not self._mpv.get("pause", True) and not self._isAtEnd
-                self._mpv.set("pause", True)
+            self._mpv.setAsync("pause", not active or self._userPaused or self._isAtEnd)
+            if not active:
                 self._saveMedia()
 
     def resizeEvent(self, event):
@@ -1088,6 +1130,8 @@ class PlayerPage(QWidget):
         event.acceptProposedAction()
 
     def shutdown(self):
+        if self._shutdownJob is not None:
+            return self._shutdownJob
         self._tickTimer.stop()
         self._pointerTimer.stop()
         self._idleTimer.stop()
@@ -1096,8 +1140,20 @@ class PlayerPage(QWidget):
         self._saveMedia()
         self._store.sync()
         self._commentsPool.shutdown(wait=False, cancel_futures=True)
-        if self._mpv is not None:
-            self._overlay.close()
-            self._mpv.close()
-            self._mpv = None
-            self._overlay = None
+        if self._overlay is not None:
+            self._overlay.detach()
+        if self._mpv is not None or self._openJob is not None:
+            self._shutdownJob = startMpvWork(closePlayback, self._mpv, self._openJob, self._overlay)
+            self._mpv = self._openJob = self._overlay = None
+        return self._shutdownJob
+
+
+def closePlayback(mpv, openJob, overlay):
+    try:
+        if openJob is not None and not openJob.cancel():
+            mpv = openJob.result()
+        if mpv is not None:
+            mpv.close()
+    finally:
+        if overlay is not None:
+            overlay.close()

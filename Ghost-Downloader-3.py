@@ -141,6 +141,12 @@ def startApp(application: Application, primaryInstance: PrimaryInstance, isSilen
         raiseWindow(window)
         return window
 
+    def quitApp() -> None:
+        if window is None:
+            application.quit()
+        else:
+            window.requestQuit()
+
     def onTaskDraftRequested(tasks, error):
         if window is None:
             createWindow().setupPacks()
@@ -232,7 +238,7 @@ def startApp(application: Application, primaryInstance: PrimaryInstance, isSilen
         setupDock(speedMeter, taskService)
     else:
         from app.view.shell.tray import SystemTrayIcon
-        tray = SystemTrayIcon(taskService, speedMeter, show, QIcon(":/image/logo.png"), parent=application)
+        tray = SystemTrayIcon(taskService, speedMeter, show, quitApp, QIcon(":/image/logo.png"), parent=application)
         tray.show()
     if sys.platform == "linux":
         from app.platform.taskbar import setLauncherProgress
@@ -408,7 +414,12 @@ if __name__ == "__main__":
     primaryInstance = instance.open(app, argv, os.getcwd())
     if primaryInstance is None:
         sys.exit(0)
-    startApp(app, primaryInstance, isSilent=isSilent(argv[1:]))
-    exitCode = app.exec()
-    primaryInstance.close()
+    from app.platform.ui_watchdog import UiWatchdog
+    watchdog = UiWatchdog(APP_DATA_DIR / "UI-hang.log", app)
+    try:
+        startApp(app, primaryInstance, isSilent=isSilent(argv[1:]))
+        exitCode = app.exec()
+    finally:
+        watchdog.stop()
+        primaryInstance.close()
     sys.exit(exitCode)

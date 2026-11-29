@@ -2,7 +2,7 @@
 
 | 组件 | 版本与来源 |
 | --- | --- |
-| Ghost Downloader 3 | 上游 `4.6.1`，提交 [`cc55b9a4cd96c29ca6393782107bb7f041a123b1`](https://github.com/XiaoYouChR/Ghost-Downloader-3/tree/cc55b9a4cd96c29ca6393782107bb7f041a123b1)。应用及修改后的源码、构建脚本见 [Down Play v1.0.3](https://github.com/wonderhate/down-play/tree/v1.0.3)，GPL-3.0。 |
+| Ghost Downloader 3 | 上游 `4.6.1`，提交 [`cc55b9a4cd96c29ca6393782107bb7f041a123b1`](https://github.com/XiaoYouChR/Ghost-Downloader-3/tree/cc55b9a4cd96c29ca6393782107bb7f041a123b1)。应用及修改后的源码、构建脚本见 [Down Play v1.0.4](https://github.com/wonderhate/down-play/tree/v1.0.4)，GPL-3.0。 |
 | libmpv | [mpv-winbuild 的 x86-64 LGPL 构建](https://github.com/zhongfly/mpv-winbuild/releases/tag/2026-11-27-1eab28e7b5)，[构建任务与校验值](https://github.com/zhongfly/mpv-winbuild/actions/runs/45995080702)，[构建配置及补丁](https://github.com/zhongfly/mpv-winbuild/tree/49520b9)，[mpv 对应源码](https://github.com/mpv-player/mpv/tree/1eab28e7b5adab874dbe3dc5bb3883ec34be3d94)。DLL 在 `runtime/libmpv-2.dll`，可替换为同架构的兼容构建。 |
 | FFmpeg | libmpv 构建内链接的 LGPL 版，[对应源码](https://github.com/FFmpeg/FFmpeg/tree/7fdb4c234)。作为下载功能包额外安装的 FFmpeg 由功能包单独管理。 |
 | Qt 与 PySide6 | `6.10.3`，[Qt Base 源码](https://code.qt.io/cgit/qt/qtbase.git/tree/?h=v6.10.3)，[PySide6、Shiboken 对应源码](https://code.qt.io/cgit/pyside/pyside-setup.git/tree/?h=v6.10.3)，[Qt 第三方组件许可证](https://doc.qt.io/qt-6/licenses-used-in-qt.html)。 |

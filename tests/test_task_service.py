@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import re
 
 import pytest
 
 from app.config.cfg import cfg
+from app.config.paths import APP_DATA_DIR
 from app.models.task import Task, TaskError, TaskStatus
 from tests.conftest import FakeSeedingTask, FakeStep
 from tests.helpers import waitUntil
@@ -25,6 +27,22 @@ async def test_add_without_start_is_paused(engine):
     assert engine.taskService.waitingOrder() == []
     engine.taskService.start(task)
     await waitUntil(lambda: task.status == TaskStatus.COMPLETED)
+
+
+async def test_pause_updates_saved_task_while_running(engine):
+    task = buildTask()
+    savedTasks = APP_DATA_DIR / "tasks.jsonl"
+
+    def savedStatus():
+        if savedTasks.is_file():
+            records = [json.loads(line) for line in savedTasks.read_text(encoding="utf-8").splitlines()]
+            return next((Task.fromDict(record).status for record in records if record["taskId"] == task.taskId), None)
+        return None
+
+    engine.taskService.add(task)
+    await waitUntil(lambda: savedStatus() == TaskStatus.RUNNING)
+    engine.taskService.pause(task)
+    await waitUntil(lambda: savedStatus() == TaskStatus.PAUSED)
 
 
 def test_add_same_task_twice_keeps_one(engine):

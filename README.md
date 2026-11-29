@@ -8,6 +8,8 @@ Windows x64 的安装包和便携版 ZIP 可从 [最新发布](https://github.co
 
 HTTP/HTTPS 下载遇到断网或读取超时时会自动重试。支持 Range 的服务器会从已保存的进度继续，其余任务会重新下载以保证文件完整。诊断日志位于用户数据目录下的 `GhostDownloader.log`。
 
+界面长时间无响应时，程序会在用户数据目录写入 `UI-hang.log`，记录当时各线程的位置，便于定位卡住的操作。
+
 解析 B 站充电专属视频前，请在 Down Play 的 **设置** → **Bilibili 下载** 中扫码登录有观看权限的账号。独立安装的 Ghost Downloader 和 Down Play 分别保存登录状态。
 
 ## 播放与弹幕
