@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from loguru import logger
 
 from app.client import buildClient
+from app.models.task import TaskError
 from .config import bilibiliConfig
 
 if TYPE_CHECKING:
@@ -14,6 +15,28 @@ if TYPE_CHECKING:
     from .task import BiliPage
 
 ALL_DASH_STREAMS = 4048
+PLAYURL_API = "https://api.bilibili.com/x/player/wbi/playurl"
+PLAYER_API = "https://api.bilibili.com/x/player/wbi/v2"
+BUVID_API = "https://api.bilibili.com/x/frontend/finger/spi"
+DEFAULT_REFERER = "https://www.bilibili.com"
+LOGIN_REQUIRED = "请在设置的 Bilibili 下载中登录账号后重试"
+
+
+def extractHeader(headers: dict[str, str] | None, name: str, default: str = "") -> str:
+    if not headers:
+        return default
+    target = name.lower()
+    for k, v in headers.items():
+        if k.lower() == target and v:
+            return v
+    return default
+
+
+def toSubtitleUrl(url: str) -> str:
+    url = str(url or "").strip()
+    if url.startswith("//"):
+        return "https:" + url
+    return url
 
 
 def toStreamUrl(s: dict) -> str:
@@ -118,6 +141,31 @@ def matchAudio(streams: list[dict], quality: int) -> dict:
     return pick(playable, key=lambda s: s["bandwidth"])
 
 
+async def resolveSignParams(signParams: Callable[[dict], dict] | None = None) -> Callable[[dict], dict]:
+    if signParams is not None:
+        return signParams
+    from .account import fetchWbiMixinKey, signWbiParams
+    mixinKey = await fetchWbiMixinKey()
+    return lambda params: signWbiParams(params, mixinKey)
+
+
+async def openPlayerClient(headers: dict[str, str] | None) -> tuple[wreq.Client, str]:
+    cookie = extractHeader(headers, "cookie")
+    referer = extractHeader(headers, "referer", DEFAULT_REFERER)
+    reqHeaders = {"referer": referer}
+    if cookie:
+        reqHeaders["cookie"] = cookie
+    client = buildClient(headers=reqHeaders)
+    if cookie and "buvid3=" not in cookie.lower():
+        buvid = await fetchBuvid(client)
+        if buvid:
+            cookie = f"{cookie}; buvid3={buvid}"
+            reqHeaders["cookie"] = cookie
+            client.close()
+            client = buildClient(headers=reqHeaders)
+    return client, cookie
+
+
 async def fetchPlayurl(
     page: BiliPage,
     *,
@@ -126,48 +174,51 @@ async def fetchPlayurl(
     signParams: Callable[[dict], dict] | None = None,
     audioQn: int,
 ) -> tuple[list[int], list[str], int]:
-    if signParams is None:
-        from .account import fetchWbiMixinKey, signWbiParams
-        mixinKey = await fetchWbiMixinKey()
-        signParams = lambda params: signWbiParams(params, mixinKey)
-
-    cookie = headers.get("cookie") or headers.get("Cookie") or ""
-    client = buildClient(headers={"cookie": cookie} if cookie else None)
+    signParams = await resolveSignParams(signParams)
+    client, cookie = await openPlayerClient(headers)
     try:
-        if cookie and "buvid3=" not in cookie.lower():
-            buvid = await fetchBuvid(client)
-            if buvid:
-                cookie = f"{cookie}; buvid3={buvid}"
-                page.headers["cookie"] = cookie
-                client.close()
-                client = buildClient(headers={"cookie": cookie})
+        if cookie:
+            page.headers["cookie"] = cookie
 
-        playParams = {"cid": page.cid, "qn": qn, "fnval": ALL_DASH_STREAMS, "fourk": 1}
-        if page.bvid:
-            playParams["bvid"] = page.bvid
-        playParams = signParams(playParams)
-        playApiUrl = f"https://api.bilibili.com/x/player/wbi/playurl?{urllib.parse.urlencode(playParams)}"
+        while True:
+            playParams = {"cid": page.cid, "qn": qn, "fnval": ALL_DASH_STREAMS, "fourk": 1}
+            if page.bvid:
+                playParams["bvid"] = page.bvid
+            query = urllib.parse.urlencode(signParams(playParams))
+            response = await client.get(f"{PLAYURL_API}?{query}")
+            try:
+                if response.status.as_int() == 412:
+                    raise TaskError("Bilibili 拦截了取流请求（412 风控），请稍后再试")
+                response.raise_for_status()
+                playPayload = await response.json()
+            finally:
+                response.close()
 
-        response = await client.get(playApiUrl)
-        status = response.status.as_int()
-        if status == 412:
-            raise ValueError("Bilibili 拦截了取流请求（412 风控）。请稍后再试，登录 Cookie 建议带上 buvid3")
-        response.raise_for_status()
-        playPayload = await response.json()
-        if playPayload.get("code") not in {None, 0}:
-            if qn != 80:
-                return await fetchPlayurl(page, qn=80, headers=headers, signParams=signParams, audioQn=audioQn)
-            raise ValueError(playPayload.get("message") or "获取 Bilibili 音视频流失败")
+            code = playPayload.get("code")
+            if code == -101:
+                raise TaskError(LOGIN_REQUIRED)
+            pageData = playPayload.get("data") or {}
+            dash = pageData.get("dash") or {}
+            if pageData.get("is_preview") in (True, 1):
+                raise TaskError("Bilibili 仅提供试看，完整视频需要观看权限")
+            if code in (None, 0) and dash.get("video"):
+                break
+            if qn == 80:
+                if code not in (None, 0):
+                    raise TaskError("获取 Bilibili 音视频流失败：{detail}", detail=playPayload.get("message") or code)
+                raise TaskError("Bilibili 未提供可下载的音视频流")
+            qn = 80
 
-        pageData = playPayload.get("data") or {}
-        dash = pageData.get("dash") or {}
-        videoStreams = list(dash.get("video") or [])
-        if not videoStreams and qn != 80:
-            return await fetchPlayurl(page, qn=80, headers=headers, signParams=signParams, audioQn=audioQn)
         acceptQuality = list(pageData.get("accept_quality") or [])
         parseDash(page, dash, qn=qn, acceptQuality=acceptQuality, audioQn=audioQn)
         if not page.subtitles:
-            page.subtitles = await fetchSubtitles(client, page)
+            try:
+                page.subtitles = await querySubtitles(
+                    client, cid=page.cid, aid=page.aid, bvid=page.bvid, signParams=signParams,
+                )
+            except Exception:
+                logger.opt(exception=True).debug("Failed to fetch subtitles for cid={}", page.cid)
+                page.subtitles = []
         return acceptQuality, list(pageData.get("accept_description") or []), qn
     finally:
         client.close()
@@ -175,7 +226,7 @@ async def fetchPlayurl(
 
 async def fetchBuvid(client: wreq.Client) -> str:
     try:
-        response = await client.get("https://api.bilibili.com/x/frontend/finger/spi")
+        response = await client.get(BUVID_API)
         payload = await response.json()
         return str(((payload.get("data") or {}).get("b_3") or "")).strip()
     except Exception:
@@ -183,25 +234,106 @@ async def fetchBuvid(client: wreq.Client) -> str:
         return ""
 
 
-async def fetchSubtitles(client: wreq.Client, page: BiliPage) -> list[dict]:
+async def querySubtitles(
+    client: wreq.Client,
+    *,
+    cid: int,
+    aid: int = 0,
+    bvid: str = "",
+    signParams: Callable[[dict], dict],
+) -> list[dict]:
+    params: dict = {"cid": cid}
+    if aid > 0:
+        params["aid"] = aid
+    elif bvid:
+        params["bvid"] = bvid
+    params = signParams(params)
+    url = f"{PLAYER_API}?{urllib.parse.urlencode(params)}"
+    response = await client.get(url)
     try:
-        params: dict = {"cid": page.cid}
-        if page.bvid:
-            params["bvid"] = page.bvid
-        url = f"https://api.bilibili.com/x/player/v2?{urllib.parse.urlencode(params)}"
-        response = await client.get(url)
+        if response.status.as_int() == 412:
+            raise TaskError("Bilibili 拦截了字幕请求（412 风控），请稍后再试")
         response.raise_for_status()
         payload = await response.json()
-        rawList = ((payload.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
-        return [
-            {
-                "lan": s["lan"],
-                "lan_doc": s.get("lan_doc", s["lan"]),
-                "subtitle_url": s.get("subtitle_url", ""),
-                "isAi": s.get("type", 0) == 1,
-            }
-            for s in rawList if s.get("lan") and s.get("subtitle_url")
-        ]
-    except Exception:
-        logger.opt(exception=True).debug("Failed to fetch subtitles for cid={}", page.cid)
-        return []
+    finally:
+        response.close()
+
+    if payload.get("code") not in {None, 0}:
+        raise ValueError(payload.get("message") or "获取 Bilibili 字幕列表失败")
+
+    data = payload.get("data") or {}
+    respCid = data.get("cid")
+    if respCid and int(respCid) != cid:
+        raise ValueError(f"字幕响应 cid 不匹配: 期望 {cid}，实际 {respCid}")
+    respAid = data.get("aid")
+    if aid > 0 and respAid and int(respAid) != aid:
+        raise ValueError(f"字幕响应 aid 不匹配: 期望 {aid}，实际 {respAid}")
+    respBvid = str(data.get("bvid") or "")
+    if bvid and respBvid and respBvid != bvid:
+        raise ValueError(f"字幕响应 bvid 不匹配: 期望 {bvid}，实际 {respBvid}")
+
+    rawList = (data.get("subtitle") or {}).get("subtitles") or []
+    return [
+        {
+            "lan": s["lan"],
+            "lan_doc": s.get("lan_doc", s["lan"]),
+            "subtitle_url": toSubtitleUrl(s.get("subtitle_url", "")),
+            "isAi": s.get("type", 0) == 1,
+        }
+        for s in rawList if s.get("lan") and s.get("subtitle_url")
+    ]
+
+
+async def fetchSubtitles(
+    cid: int,
+    *,
+    aid: int = 0,
+    bvid: str = "",
+    headers: dict[str, str] | None = None,
+) -> list[dict]:
+    signParams = await resolveSignParams()
+    client, _ = await openPlayerClient(headers)
+    try:
+        return await querySubtitles(client, cid=cid, aid=aid, bvid=bvid, signParams=signParams)
+    finally:
+        client.close()
+
+
+def toSrtTime(seconds: float) -> str:
+    totalMs = int(round(seconds * 1000))
+    h, rem = divmod(totalMs // 1000, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d},{totalMs % 1000:03d}"
+
+
+def toSrt(body: list[dict]) -> str:
+    lines: list[str] = []
+    seq = 0
+    for entry in body:
+        content = str(entry.get("content", "")).strip()
+        if not content:
+            continue
+        seq += 1
+        lines.append(str(seq))
+        lines.append(f"{toSrtTime(float(entry.get('from', 0)))} --> {toSrtTime(float(entry.get('to', 0)))}")
+        lines.append(content)
+        lines.append("")
+    return "\n".join(lines)
+
+
+async def fetchSubtitleSrt(url: str, *, headers: dict[str, str] | None = None) -> str:
+    url = toSubtitleUrl(url)
+    if not url:
+        return ""
+    referer = extractHeader(headers, "referer", DEFAULT_REFERER)
+    client = buildClient(headers={"referer": referer})
+    try:
+        response = await client.get(url)
+        try:
+            response.raise_for_status()
+            payload = await response.json()
+        finally:
+            response.close()
+    finally:
+        client.close()
+    return toSrt(payload.get("body") or [])

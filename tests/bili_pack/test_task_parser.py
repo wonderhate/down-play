@@ -4,12 +4,130 @@ import json
 from pathlib import Path
 
 import pytest
+from aiohttp import web
 
+from app.models.pack import PackServices
 from app.models.task import ResourceTaskOptions
-from bili_pack.pack import BilibiliParser
+from bili_pack import account, pack, stream
+from bili_pack.config import bilibiliConfig
+from bili_pack.pack import BilibiliPack, BilibiliParser
 from bili_pack.parse import BiliUrl, buildFavoritePages, buildPages, parseBiliUrl
+from tests.helpers import waitUntil
 
 FAVORITE_SAMPLE = Path(__file__).parent.parent / "samples" / "bilibili_favorite.json"
+CHARGING_URL = "https://www.bilibili.com/video/BV1supporter/"
+PUBLIC_URL = "https://www.bilibili.com/video/BV1public/"
+
+
+@pytest.fixture(params=["desktop", "android"])
+def engine(startEngine, request):
+    return startEngine(request.param)
+
+
+@pytest.fixture
+async def biliSite(engine, startServer, monkeypatch):
+    engine.featureService.register(BilibiliPack(PackServices(engine.coroutineRunner, engine.speedMeter)))
+    playRequests = []
+
+    async def handler(request: web.Request) -> web.Response:
+        cookie = request.cookies.get("SESSDATA")
+        bvid = request.query.get("bvid", "BV1supporter")
+        if request.path.endswith("/view"):
+            if cookie == "expired":
+                return web.json_response({"code": -101, "message": "账号未登录"})
+            return web.json_response({"code": 0, "data": {
+                "aid": 100,
+                "bvid": bvid,
+                "title": "视频测试",
+                "pages": [buildPage(200, 1, "正片")],
+                "is_upower_exclusive": bvid != "BV1public",
+                "is_upower_play": cookie in {"supporter", "preview"},
+                "is_upower_preview": bvid != "BV1public",
+            }})
+        if request.path.endswith("/nav"):
+            return web.json_response({"code": 0, "data": {"wbi_img": {
+                "img_url": "https://example.test/0123456789abcdef0123456789abcdef.png",
+                "sub_url": "https://example.test/fedcba9876543210fedcba9876543210.png",
+            }}})
+        if request.path.endswith("/playurl"):
+            playRequests.append((cookie, request.headers.get("Referer"), dict(request.query)))
+            if cookie not in {"supporter", "preview"} and bvid != "BV1public":
+                return web.json_response({"code": 0, "data": {"durl": [{"url": "https://example.test/preview.mp4"}]}})
+            if request.query["qn"] == "120":
+                return web.json_response({"code": 0, "data": {}})
+            return web.json_response({"code": 0, "data": {
+                "is_preview": int(cookie == "preview"),
+                "accept_quality": [80],
+                "dash": {
+                    "video": [{"id": 80, "bandwidth": 8000, "baseUrl": "https://example.test/video.m4s"}],
+                    "audio": [{"id": 30280, "bandwidth": 192000, "baseUrl": "https://example.test/audio.m4s"}],
+                },
+            }})
+        return web.json_response({"code": 0, "data": {}})
+
+    baseUrl = await startServer(handler)
+    monkeypatch.setattr(pack, "VIEW_API", f"{baseUrl}/view")
+    monkeypatch.setattr(account, "LOGIN_INFO_API", f"{baseUrl}/nav")
+    monkeypatch.setattr(stream, "PLAYURL_API", f"{baseUrl}/playurl")
+    monkeypatch.setattr(stream, "PLAYER_API", f"{baseUrl}/player")
+    return playRequests
+
+
+async def test_parse_charging_video_with_saved_account(draft, biliSite):
+    bilibiliConfig.userCookie.value = "SESSDATA=supporter; buvid3=fixture"
+    bilibiliConfig.defaultQuality.value = 120
+
+    draft.setUrls([CHARGING_URL])
+
+    await waitUntil(lambda: draft.taskByUrl(CHARGING_URL) is not None)
+    task = draft.taskByUrl(CHARGING_URL)
+    assert task.requestedQn == 80
+    assert (task.files[0].videoUrl, task.files[0].audioUrl) == (
+        "https://example.test/video.m4s", "https://example.test/audio.m4s",
+    )
+    assert [(cookie, referer, query["qn"]) for cookie, referer, query in biliSite] == [
+        ("supporter", CHARGING_URL, "120"), ("supporter", CHARGING_URL, "80"),
+    ]
+    assert all(len(query["w_rid"]) == 32 for _, _, query in biliSite)
+
+
+@pytest.mark.parametrize(("session", "message"), [
+    ("", "登录有充电权限的账号"),
+    ("reader", "当前账号无法观看此充电专属视频"),
+    ("expired", "在设置的 Bilibili 下载中登录"),
+])
+async def test_parse_charging_video_explains_missing_access(draft, biliSite, session, message):
+    bilibiliConfig.userCookie.value = f"SESSDATA={session}; buvid3=fixture" if session else ""
+    failures = []
+    draft.parseFailed.connect(lambda url, error: failures.append(str(error)))
+
+    draft.setUrls([CHARGING_URL])
+
+    await waitUntil(lambda: len(failures) == 1)
+    assert message in failures[0]
+    assert draft.taskByUrl(CHARGING_URL) is None
+    assert not biliSite
+
+
+async def test_parse_rejects_preview_stream(draft, biliSite):
+    bilibiliConfig.userCookie.value = "SESSDATA=preview; buvid3=fixture"
+    failures = []
+    draft.parseFailed.connect(lambda url, error: failures.append(str(error)))
+
+    draft.setUrls([CHARGING_URL])
+
+    await waitUntil(lambda: len(failures) == 1)
+    assert "仅提供试看" in failures[0]
+    assert draft.taskByUrl(CHARGING_URL) is None
+    assert len(biliSite) == 1
+
+
+async def test_parse_public_video_without_login(draft, biliSite):
+    draft.setUrls([PUBLIC_URL])
+
+    await waitUntil(lambda: draft.taskByUrl(PUBLIC_URL) is not None)
+    assert draft.taskByUrl(PUBLIC_URL).files[0].videoUrl == "https://example.test/video.m4s"
+    assert len(biliSite) == 1 and biliSite[0][0] is None
 
 
 def test_parse_bvid_link():

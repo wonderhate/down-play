@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QColor, QTextCursor, QTextOption
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QHBoxLayout, QSizePolicy, QVBoxLayout
 from qframelesswindow import FramelessDialog
@@ -84,7 +84,8 @@ class TaskDraftDialog(MessageBoxBase):
         self._standaloneWrapper = StandaloneWrapper(self)
         self.destroyed.connect(self._standaloneWrapper.deleteLater)
         self._isStandalone = False
-        self._dragPos = QPoint()
+        self._isClosing = False
+        self._maskPress = None
         self.titleLabel = SubtitleLabel(self.tr("添加任务"), self)
         self.urlEdit = AutoSizingEdit(self)
         self.progressBar = IndeterminateProgressBar(self)
@@ -160,6 +161,7 @@ class TaskDraftDialog(MessageBoxBase):
         from app.platform.desktop import raiseWindow
 
         if not self.isActive:
+            self._isClosing = False
             self.optionGroup.reset()
 
         if self._isStandalone and self._standaloneWrapper.isVisible():
@@ -169,9 +171,9 @@ class TaskDraftDialog(MessageBoxBase):
             return
 
         if self.isVisible() and not self._isStandalone:
-            self.setGraphicsEffect(None)
-            self.widget.setGraphicsEffect(None)
             QDialog.done(self, QDialog.DialogCode.Rejected)
+            self._isClosing = False
+            self._maskPress = None
 
         if not self._isStandalone:
             self._toStandalone()
@@ -185,9 +187,12 @@ class TaskDraftDialog(MessageBoxBase):
         self.urlEdit.setFocus()
         self.urlEdit.moveCursor(QTextCursor.MoveOperation.End)
 
-    def showMask(self) -> int:
-        if not self.isActive:
-            self.optionGroup.reset()
+    def showMask(self) -> None:
+        if self.isActive:
+            return
+        self._isClosing = False
+        self._maskPress = None
+        self.optionGroup.reset()
         if self._isStandalone:
             self._toMask()
 
@@ -205,7 +210,8 @@ class TaskDraftDialog(MessageBoxBase):
         self.urlEdit.setFocus()
         self.urlEdit.moveCursor(QTextCursor.MoveOperation.End)
 
-        return self.exec()
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.open()
 
     def addUrls(self, urls: list[str]) -> None:
         if not urls:
@@ -229,10 +235,15 @@ class TaskDraftDialog(MessageBoxBase):
             QTimer.singleShot(0, lambda: self._showAddError(tasks, error))
 
     def done(self, code: int, autoStart=True) -> None:
+        if self._isClosing:
+            return
+        self._isClosing = True
+        self._maskPress = None
         if code == QDialog.DialogCode.Accepted:
             self._draft.confirm(autoStart=autoStart)
             if self._draft.urls():
                 self.urlEdit.setPlainText("\n".join(self._draft.urls()))
+                self._isClosing = False
                 return
             addRecentFolder(str(self.optionGroup.options()["outputFolder"]))
         else:
@@ -257,22 +268,22 @@ class TaskDraftDialog(MessageBoxBase):
         if obj is not self.windowMask:
             return super().eventFilter(obj, event)
 
-        if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
-            self._dragPos = event.pos()
+        kind = event.type()
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            self._maskPress = event.position().toPoint()
             return True
 
-        if event.type() == QEvent.Type.MouseMove and not self._dragPos.isNull():
-            window = self.window()
-            if window.isMaximized():
-                window.showNormal()
-            position = window.pos() + event.pos() - self._dragPos
-            position.setX(max(0, position.x()))
-            position.setY(max(0, position.y()))
-            window.move(position)
+        if kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            start = self._maskPress
+            self._maskPress = None
+            if (
+                start is not None
+                and (event.position().toPoint() - start).manhattanLength() < QApplication.startDragDistance()
+                and not self.urlEdit.toPlainText().strip()
+                and not self._draft.urls()
+            ):
+                self.reject()
             return True
-
-        if event.type() == QEvent.Type.MouseButtonRelease:
-            self._dragPos = QPoint()
 
         return super().eventFilter(obj, event)
 

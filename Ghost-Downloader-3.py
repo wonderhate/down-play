@@ -38,15 +38,10 @@ def setupEnvironment() -> None:
     if sys.platform == "win32":
         setupHiddenSubprocess()
 
-    from app.view.qfw_patch import (
-        patchLinuxFrameless, patchMaskDialogAnimation, patchWindowsFrameless,
-    )
-    # Wayland 上在绘制中截图会递归重绘，卡住合成器 #1017
-    if sys.platform != "linux":
-        patchMaskDialogAnimation()
-    else:
+    from app.view.qfw_patch import patchLinuxFrameless, patchWindowsFrameless
+    if sys.platform == "linux":
         patchLinuxFrameless()
-    if sys.platform == "win32":
+    elif sys.platform == "win32":
         patchWindowsFrameless()
     qconfig.load(f"{APP_DATA_DIR}/UserConfig.json", cfg)
 

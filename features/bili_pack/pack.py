@@ -8,12 +8,12 @@ from wreq.redirect import Policy
 from app.client import buildClient
 from app.i18n import N
 from app.models.pack import FeaturePack, TaskParser
-from app.models.task import Task, TaskOptions
+from app.models.task import Task, TaskError, TaskOptions
 from app.platform.filesystem import toSafeFilename
-from .account import BilibiliAccount
+from .account import BilibiliAccount, toCookie
 from .config import bilibiliConfig
 from .parse import buildFavoritePages, buildPages, matchFavoriteVideo, matchShortUrl, parseBiliUrl, toHttps
-from .stream import buildSize, fetchPlayurl, toStreamUrl
+from .stream import LOGIN_REQUIRED, buildSize, extractHeader, fetchPlayurl, toStreamUrl
 from .task import BiliPage, BilibiliTask
 
 if TYPE_CHECKING:
@@ -24,6 +24,9 @@ if TYPE_CHECKING:
     from app.view.cards.draft_cards import DraftCard
     from app.view.cards.task_cards import TaskCard
     from app.view.components.option_cards import OptionCard
+
+
+VIEW_API = "https://api.bilibili.com/x/web-interface/view"
 
 
 class BilibiliParser(TaskParser):
@@ -52,14 +55,8 @@ class BilibiliParser(TaskParser):
         subworkerCount = options.subworkerCount
         outputFolder = options.outputFolder
 
-        await self.pack.account.fetchWbiKeys()
-
-        apiHeaders = {}
-        cookie = self.pack.account.cookie
-        if cookie:
-            apiHeaders["cookie"] = cookie
-
-        client = buildClient(emulation=None, headers=apiHeaders)
+        cookie = self.pack.account.cookie or extractHeader(options.headers, "cookie")
+        client = buildClient(emulation=None, headers={"cookie": cookie} if cookie else None)
 
         try:
             if matchShortUrl(url):
@@ -69,6 +66,11 @@ class BilibiliParser(TaskParser):
                 parsedPages, title, coverUrl = await fetchFavorite(client, biliUrl.favoriteId)
             elif biliUrl.videoId or biliUrl.seasonId:
                 viewData = await fetchView(client, biliUrl)
+                if viewData.get("is_upower_exclusive") is True:
+                    if not toCookie(cookie).startswith("SESSDATA="):
+                        raise TaskError("请在设置的 Bilibili 下载中登录有充电权限的账号")
+                    if viewData.get("is_upower_play") is False:
+                        raise TaskError("当前账号无法观看此充电专属视频，请确认登录和充电档位")
                 parsedPages, title, coverUrl = buildPages(viewData, biliUrl)
             else:
                 raise ValueError("不是有效的 Bilibili 视频链接")
@@ -80,7 +82,7 @@ class BilibiliParser(TaskParser):
                 (parsed.hostname or "").lower() != "bilibili.com"
             ) else url
             downloadHeaders = {
-                **dict(options.headers),
+                **{name: value for name, value in options.headers.items() if name.lower() != "cookie"},
                 "referer": referer,
             }
             if cookie:
@@ -95,6 +97,7 @@ class BilibiliParser(TaskParser):
                 page.headers = dict(downloadHeaders)
                 page.subworkerCount = subworkerCount
             template = next((p for p in parsedPages if p.selected), parsedPages[0])
+            await self.pack.account.fetchWbiKeys()
             acceptQuality, acceptDescription, requestedQuality = await fetchPlayurl(
                 template,
                 qn=requestedQuality,
@@ -219,13 +222,18 @@ async def fetchView(client: wreq.Client, biliUrl: BiliUrl) -> dict:
             raise ValueError("未获取到合集信息")
 
     viewApiUrl = (
-        f"https://api.bilibili.com/x/web-interface/view?aid={videoId[2:]}"
+        f"{VIEW_API}?aid={videoId[2:]}"
         if videoId.startswith("av")
-        else f"https://api.bilibili.com/x/web-interface/view?bvid={videoId}"
+        else f"{VIEW_API}?bvid={videoId}"
     )
     response = await client.get(viewApiUrl)
-    response.raise_for_status()
-    viewPayload = await response.json()
+    try:
+        response.raise_for_status()
+        viewPayload = await response.json()
+    finally:
+        response.close()
+    if viewPayload.get("code") == -101:
+        raise TaskError(LOGIN_REQUIRED)
     if viewPayload.get("code") not in {None, 0}:
         raise ValueError(viewPayload.get("message") or "获取 Bilibili 视频信息失败")
     return viewPayload.get("data") or {}

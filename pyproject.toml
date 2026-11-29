@@ -16,7 +16,7 @@ dependencies = [
     "numpy==2.5.5; sys_platform == 'win32' and platform_machine == 'AMD64'",
     "onnxruntime==1.32.0; sys_platform == 'win32' and platform_machine == 'AMD64'",
     "pyside6~=6.10.3",
-    "pyside6-fluent-widgets>=1.11.3.2",
+    "pyside6-fluent-widgets>=1.11.3.3",
     "qrcode>=8.2",
     "regex==2026.11.25",
     "websockets>=14",
@@ -65,4 +65,4 @@ override-dependencies = [
 ]
 
 [tool.uv.sources]
-pyside6-fluent-widgets = { git = "https://github.com/XiaoYouChR/PyQt-Fluent-Widgets.git", tag = "v1.11.3.2" }
+pyside6-fluent-widgets = { git = "https://github.com/XiaoYouChR/PyQt-Fluent-Widgets.git", tag = "v1.11.3.3" }

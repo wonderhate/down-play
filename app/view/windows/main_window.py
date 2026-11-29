@@ -352,7 +352,7 @@ class MainWindow(MSFluentWindow):
         dialog = self._draftDialog
         if urls:
             dialog.addUrls(urls)
-        if not dialog.isVisible():
+        if not dialog.isActive:
             dialog.showMask()
 
     def addTasks(self, tasks: list[Task], error: TaskError | None = None) -> None:
