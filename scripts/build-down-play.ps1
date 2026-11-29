@@ -48,12 +48,19 @@ try {
     & $cmake --build $cliWork --config Release
     if ($LASTEXITCODE -ne 0) { throw 'Could not build ghd.' }
 
+    $danmakuWork = Join-Path $project 'build/danmaku'
+    & $cmake -S (Join-Path $project 'tools/danmaku') -B $danmakuWork -A x64
+    if ($LASTEXITCODE -ne 0) { throw 'Could not configure the danmaku compositor.' }
+    & $cmake --build $danmakuWork --config Release
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build the danmaku compositor.' }
+    Copy-Item -LiteralPath (Join-Path $danmakuWork 'Release/downplay-danmaku.dll') -Destination $runtime
+
     $bundleRuntime = Join-Path $binary 'runtime'
     $bundleLicenses = Join-Path $binary 'licenses'
     $bundleBin = Join-Path $binary 'bin'
     New-Item -ItemType Directory -Path $bundleRuntime, $bundleLicenses, $bundleBin -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $cliWork 'Release/ghd.exe') -Destination $bundleBin
-    foreach ($file in 'libmpv-2.dll', 'human_segmentation_pphumanseg_2023mar.onnx') {
+    foreach ($file in 'libmpv-2.dll', 'downplay-danmaku.dll', 'human_segmentation_pphumanseg_2023mar.onnx') {
         Copy-Item -LiteralPath (Join-Path $runtime $file) -Destination $bundleRuntime
     }
     Copy-Item -LiteralPath (Join-Path $runtime 'PPHumanSeg-LICENSE.txt') -Destination $bundleLicenses

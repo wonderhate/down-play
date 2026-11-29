@@ -93,7 +93,7 @@ def request(argv: list[str], cwd: str) -> int | None:
             reply = UNAVAILABLE
     if reply is None:
         return None
-    if reply.output:
+    if reply.output and sys.stdout is not None:
         print(toTerminal(reply.output) if sys.stdout.isatty() else reply.output)
     return reply.exitCode
 

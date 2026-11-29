@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 from shutil import disk_usage
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from enum import StrEnum
 from shutil import move
@@ -266,8 +266,11 @@ class TaskQueue:
     def runningIds(self) -> list[str]:
         return list(self._running)
 
-    def nextWaiting(self) -> str | None:
-        return self._waiting.pop(0) if self._waiting else None
+    def nextWaiting(self, stopping: Collection[str]) -> str | None:
+        for index, taskId in enumerate(self._waiting):
+            if taskId not in stopping:
+                return self._waiting.pop(index)
+        return None
 
 
 class TaskService:
@@ -307,6 +310,7 @@ class TaskService:
         self._speedMeter = speedMeter
         self._store = TaskStore(deleteRecoverably)
         self._queue = TaskQueue()
+        self._stopping: dict[str, list[Callable]] = {}
         self._seeding: dict[str, str] = {}
         self._checksums: dict[str, ChecksumWork] = {}
         self._fileWatcher = fileWatcher
@@ -573,15 +577,16 @@ class TaskService:
 
     def _schedule(self, task: Task) -> None:
         self._queue.wait(task.taskId)
-        self._pump()
+        if task.taskId not in self._stopping:
+            self._pump()
 
     def _dispatch(self, task: Task) -> None:
 
         task.setStatus(TaskStatus.RUNNING)
         workId = self._coroutineRunner.submit(
             task.run(self._speedMeter.addSpeed, self._speedMeter.waitForSpeedLimit),
-            done=lambda _: self._onRunDone(task),
-            failed=lambda error: self._onRunFailed(task, error),
+            done=lambda _: self._onRunDone(task, workId),
+            failed=lambda error: self._onRunFailed(task, workId, error),
         )
         self._queue.run(task.taskId, workId)
         self.taskStarted.emit(task)
@@ -634,8 +639,22 @@ class TaskService:
         if task.isSeeding:
             task.isSeeding = False
             self.seedingStopped.emit(task)
-        if workId is not None:
-            self._coroutineRunner.cancel(workId, finished=finished)
+        taskId = task.taskId
+        if taskId in self._stopping:
+            if finished is not None:
+                self._stopping[taskId].append(finished)
+        elif workId is not None:
+            self._stopping[taskId] = [finished] if finished is not None else []
+
+            def onStopped() -> None:
+                try:
+                    for callback in self._stopping.pop(taskId):
+                        callback()
+                finally:
+                    if self._queue.isWaiting(taskId):
+                        self._pump()
+
+            self._coroutineRunner.cancel(workId, finished=onStopped)
         elif finished is not None:
             finished()
 
@@ -650,7 +669,7 @@ class TaskService:
 
     def _pump(self) -> None:
         while self._queue.runningCount() < cfg.maxTaskNum.value:
-            taskId = self._queue.nextWaiting()
+            taskId = self._queue.nextWaiting(self._stopping)
             if taskId is None:
                 break
             task = self._store.taskById(taskId)
@@ -665,7 +684,9 @@ class TaskService:
         else:
             self._speedMeter.stop()
 
-    def _onRunDone(self, task: Task) -> None:
+    def _onRunDone(self, task: Task, workId: str) -> None:
+        if self._queue.workIdOf(task.taskId) != workId:
+            return
         self._queue.done(task.taskId)
         self._flushSoon()
         self.taskCompleted.emit(task)
@@ -677,7 +698,9 @@ class TaskService:
         if self._queue.runningCount() == 0:
             self.tasksAllCompleted.emit()
 
-    def _onRunFailed(self, task: Task, error: Exception) -> None:
+    def _onRunFailed(self, task: Task, workId: str, error: Exception) -> None:
+        if self._queue.workIdOf(task.taskId) != workId:
+            return
         self._queue.done(task.taskId)
         self._flushSoon()
         self.taskFailed.emit(task)

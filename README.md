@@ -4,7 +4,9 @@ Down Play 把基于 libmpv 的本地弹幕播放器嵌入 Ghost Downloader 3。�
 
 ## 下载
 
-Windows x64 可用 [安装包](https://github.com/wonderhate/down-play/releases/download/v1.0.0/DownPlay-1.0.0-win-x64-setup.exe) 或 [便携版 ZIP](https://github.com/wonderhate/down-play/releases/download/v1.0.0/DownPlay-1.0.0-win-x64-portable.zip)。便携版完整解压后运行 `DownPlay.exe`，设置与任务保存在同目录下的 `DownPlay` 文件夹。安装版使用独立的 `DownPlay` 用户数据目录。
+Windows x64 可用 [安装包](https://github.com/wonderhate/down-play/releases/download/v1.0.1/DownPlay-1.0.1-win-x64-setup.exe) 或 [便携版 ZIP](https://github.com/wonderhate/down-play/releases/download/v1.0.1/DownPlay-1.0.1-win-x64-portable.zip)。便携版完整解压后运行 `DownPlay.exe`，设置与任务保存在同目录下的 `DownPlay` 文件夹。安装版使用独立的 `DownPlay` 用户数据目录。
+
+HTTP/HTTPS 下载遇到断网或读取超时时会自动重试。支持 Range 的服务器会从已保存的进度继续，其余任务会重新下载以保证文件完整。诊断日志位于用户数据目录下的 `GhostDownloader.log`。
 
 ## 播放与弹幕
 

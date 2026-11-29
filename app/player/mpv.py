@@ -1,7 +1,9 @@
+from collections import deque
 from collections.abc import Iterator
 import ctypes as c
 from pathlib import Path
 import os
+from time import monotonic
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
@@ -37,6 +39,10 @@ Node._fields_ = [("value", NodeValue), ("format", c.c_int)]
 
 class Event(c.Structure):
     _fields_ = [("id", c.c_int), ("error", c.c_int), ("request", c.c_uint64), ("data", c.c_void_p)]
+
+
+class EventProperty(c.Structure):
+    _fields_ = [("name", c.c_char_p), ("format", c.c_int), ("data", c.POINTER(Node))]
 
 
 class EndFile(c.Structure):
@@ -83,12 +89,15 @@ class Mpv:
             "terminate_destroy": (None, c.c_void_p),
             "error_string": (c.c_char_p, c.c_int),
             "command": (c.c_int, c.c_void_p, c.POINTER(c.c_char_p)),
+            "command_async": (c.c_int, c.c_void_p, c.c_uint64, c.POINTER(c.c_char_p)),
             "command_ret": (c.c_int, c.c_void_p, c.POINTER(c.c_char_p), c.POINTER(Node)),
             "get_property": (c.c_int, c.c_void_p, c.c_char_p, c.c_int, c.c_void_p),
             "set_property_string": (c.c_int, c.c_void_p, c.c_char_p, c.c_char_p),
             "free_node_contents": (None, c.POINTER(Node)),
             "wait_event": (c.POINTER(Event), c.c_void_p, c.c_double),
+            "wait_async_requests": (None, c.c_void_p),
             "request_log_messages": (c.c_int, c.c_void_p, c.c_char_p),
+            "observe_property": (c.c_int, c.c_void_p, c.c_uint64, c.c_char_p, c.c_int),
         }
         for name, (result, *arguments) in api.items():
             function = getattr(self.dll, "mpv_" + name)
@@ -99,19 +108,38 @@ class Mpv:
             raise MpvError("libmpv 初始化失败")
         self.last_log = ""
         self.overlay_visible = False
+        self.properties = {}
+        self.spareBitmaps = deque(maxlen=3)
+        self.pendingBitmaps = {}
+        self.bitmapRequest = 0
         try:
             options = {
-                "wid": str(window_id & 0xffffffff), "config": "no", "load-scripts": "no",
+                "config": "no", "load-scripts": "no",
                 "input-terminal": "no", "input-vo-keyboard": "no", "input-builtin-bindings": "no",
                 "osc": "no", "sub-auto": "no", "sid": "no", "keep-open": "yes", "idle": "yes",
-                "hwdec": "no" if software else "auto-safe", "vo": "gpu-next,gpu",
-                "gpu-api": "d3d11", "input-builtin-drag-and-drop": "no", "autoload-files": "no",
+                "input-builtin-drag-and-drop": "no", "autoload-files": "no",
                 "osd-level": "0", "volume-max": "100",
             }
+            if window_id is None:
+                options.update({
+                    "vo": "null", "aid": "no", "hwdec": "no", "pause": "yes", "screenshot-sw": "yes",
+                    "vf": "lavfi=[scale=192:192:flags=fast_bilinear]", "vd-lavc-threads": "2",
+                    "vd-lavc-skiploopfilter": "all",
+                })
+            else:
+                options.update({
+                    "wid": str(window_id & 0xffffffff), "hwdec": "no" if software else "auto-safe",
+                    "vo": "gpu-next,gpu", "gpu-api": "d3d11",
+                })
             for name, value in options.items():
                 self.check(self.dll.mpv_set_option_string(self.handle, name.encode(), value.encode()), name)
             self.check(self.dll.mpv_initialize(self.handle), "initialize")
             self.dll.mpv_request_log_messages(self.handle, b"warn")
+            for index, name in enumerate((
+                "time-pos", "duration", "pause", "paused-for-cache", "seeking", "eof-reached", "speed",
+                "container-fps", "estimated-vf-fps", "osd-dimensions",
+            ), 1):
+                self.check(self.dll.mpv_observe_property(self.handle, index, name.encode(), 6), name)
         except Exception:
             self.close()
             raise
@@ -122,8 +150,10 @@ class Mpv:
 
     def close(self):
         if self.handle:
+            self.dll.mpv_wait_async_requests(self.handle)
             self.dll.mpv_terminate_destroy(self.handle)
             self.handle = None
+            self.pendingBitmaps.clear()
 
     def arguments(self, commands):
         values = [str(item).encode("utf-8") for item in commands]
@@ -152,32 +182,57 @@ class Mpv:
         if required:
             self.check(status, name)
 
-    def events(self) -> Iterator[tuple[int, object]]:
+    def events(self, timeout=0) -> Iterator[tuple[int, object]]:
         while self.handle:
-            event = self.dll.mpv_wait_event(self.handle, 0).contents
+            event = self.dll.mpv_wait_event(self.handle, timeout).contents
+            timeout = 0
             if not event.id:
                 break
             if event.id == 2 and event.data:
                 log = c.cast(event.data, c.POINTER(LogMessage)).contents
                 if log.level in (b"fatal", b"error"):
                     self.last_log = (log.text or b"").decode("utf-8", "replace").strip()
+            elif event.id == 5:
+                image = self.pendingBitmaps.pop(event.request, None)
+                if image is not None:
+                    self.spareBitmaps.append(image)
             elif event.id == 7 and event.data:
                 end = c.cast(event.data, c.POINTER(EndFile)).contents
                 yield event.id, (end.reason, self.dll.mpv_error_string(end.error).decode(), end.entry_id)
+            elif event.id == 22 and event.data:
+                prop = c.cast(event.data, c.POINTER(EventProperty)).contents
+                self.properties[prop.name.decode()] = decode(prop.data.contents) if prop.format == 6 else None
             else:
                 yield event.id, None
 
-    def bitmap(self, image, x, y, width, height, overlay_id=0):
+    def canSubmitBitmap(self):
+        return len(self.pendingBitmaps) < 2
+
+    def createBitmap(self, size):
+        for index, image in enumerate(self.spareBitmaps):
+            if image.size() == size:
+                del self.spareBitmaps[index]
+                return image
+        return QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
+
+    def bitmap(self, image, x, y):
         buffer = image.bits()
         address = c.addressof(c.c_ubyte.from_buffer(buffer))
-        result = self.command(
-            "overlay-add", overlay_id, x, y, f"&{address}", 0, "bgra", image.width(), image.height(),
-            image.bytesPerLine(), width, height, required=False,
-        )
-        self.overlay_visible = self.overlay_visible or result
+        commands = self.arguments((
+            "overlay-add", 0, x, y, f"&{address}", 0, "bgra", image.width(), image.height(),
+            image.bytesPerLine(),
+        ))
+        self.bitmapRequest += 1
+        result = self.dll.mpv_command_async(self.handle, self.bitmapRequest, commands)
+        if result >= 0:
+            self.pendingBitmaps[self.bitmapRequest] = image
+            self.overlay_visible = True
+        return result >= 0
 
     def clear_bitmap(self):
         if self.overlay_visible:
+            if self.pendingBitmaps:
+                self.dll.mpv_wait_async_requests(self.handle)
             self.command("overlay-remove", 0, required=False)
             self.overlay_visible = False
 
@@ -207,3 +262,55 @@ class Mpv:
                                 Qt.TransformationMode.SmoothTransformation).copy()
         finally:
             self.dll.mpv_free_node_contents(c.byref(node))
+
+
+class PortraitFrames:
+    def __init__(self):
+        self.decoder = None
+        self.path = None
+        self.rate = 1
+        self.isPaused = True
+
+    def setPaused(self, paused):
+        if self.decoder is not None and self.isPaused != paused:
+            self.decoder.set("pause", paused)
+            self.isPaused = paused
+
+    def waitForFrame(self):
+        deadline = monotonic() + 1.25
+        while monotonic() < deadline:
+            for event, payload in self.decoder.events(.05):
+                if event == 21:
+                    return True
+                if event == 7 and payload[0] == 4:
+                    raise MpvError(self.decoder.last_log or payload[1])
+        return False
+
+    def capture(self, path, time, rate, paused):
+        if self.decoder is None:
+            self.decoder = Mpv(None)
+        list(self.decoder.events())
+        if path != self.path:
+            self.setPaused(True)
+            self.decoder.command("loadfile", str(path), "replace", 0, f"start={time:.6f}")
+            if not self.waitForFrame():
+                self.path = None
+                return QImage()
+            self.path = path
+        else:
+            position = self.decoder.get("time-pos")
+            if position is not None and abs(position - time) > (.06 if paused else .22 * rate):
+                self.setPaused(True)
+                self.decoder.command("seek", f"{time:.6f}", "absolute+exact")
+                if not self.waitForFrame():
+                    return QImage()
+        frame = self.decoder.screenshot(192, 192)
+        if rate != self.rate:
+            self.decoder.set("speed", rate)
+            self.rate = rate
+        self.setPaused(paused)
+        return frame
+
+    def close(self):
+        if self.decoder is not None:
+            self.decoder.close()

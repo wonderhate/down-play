@@ -39,7 +39,7 @@ class Settings:
         )
 
 
-@dataclass(slots=True)
+@dataclass(eq=False, slots=True)
 class Placement:
     comment: Comment
     y: float
@@ -121,6 +121,9 @@ class Timeline:
             self.recent = {key: place for key, place in self.recent.items() if place.end > when}
         return self.current
 
+    def fontSize(self, comment, height):
+        return round(bounded(self.base_size * comment.size / 25, 9, min(180, height)))
+
     def add(self, comment, width, height, rate, settings):
         self.current = [place for place in self.current if place.end > comment.time]
         if comment.kind == "script":
@@ -133,7 +136,7 @@ class Timeline:
             return
         if len(self.current) >= (settings.density or (80 if settings.density_mode == "normal" else 300)):
             return
-        font_size = round(bounded(self.base_size * comment.size / 25, 9, min(180, height)))
+        font_size = self.fontSize(comment, height)
         if special:
             seconds = comment.duration or 30
             self.current.append(Placement(comment, 0, 0, 0, font_size, comment.time,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+from hashlib import sha256
 from pathlib import Path
 from struct import pack
 
@@ -9,8 +10,14 @@ import pytest
 from aiohttp import web
 
 from app.models.task import SpecialFileSize, Task, TaskError, TaskStatus
+from features.http_pack import task as httpTask
 from features.http_pack.task import HttpTask, HttpTaskStep
-from tests.helpers import buildFileContent, buildRangeHandler, runStep
+from tests.helpers import buildFileContent, buildRangeHandler, runStep, waitUntil
+
+
+@pytest.fixture(params=["desktop", "android"])
+def engine(startEngine, request):
+    return startEngine(request.param)
 
 
 def buildStep(url: str, tmp_path: Path, *, fileSize: int, subworkerCount: int = 2,
@@ -375,6 +382,117 @@ async def test_run_retries_first_request_after_server_error(startServer, tmp_pat
     await runStep(step)
 
     assert (tmp_path / "test.bin").read_bytes() == content
+
+
+@pytest.mark.asyncio(loop_factories=["asyncio", "uvloop"])
+async def test_run_renews_redirect_after_disconnect(startServer, tmp_path, monkeypatch):
+    monkeypatch.setattr(httpTask, "RETRY_DELAY", 0.05, raising=False)
+    content = buildFileContent(180_000)
+    firstBytes = 32_769
+    serveFile = buildRangeHandler(content)
+    redirects = []
+    recoveredRanges = []
+    isDisconnected = False
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        nonlocal isDisconnected
+        if request.path == "/file":
+            target = "/expired" if not isDisconnected else "/renewed"
+            redirects.append(target)
+            raise web.HTTPFound(target)
+        if request.path == "/expired":
+            if isDisconnected:
+                return web.Response(status=403)
+            response = web.StreamResponse(headers={"Content-Length": str(len(content))})
+            await response.prepare(request)
+            await response.write(content[:firstBytes])
+            await asyncio.sleep(0.05)
+            isDisconnected = True
+            request.transport.abort()
+            return response
+        recoveredRanges.append(request.headers.get("Range"))
+        return await serveFile(request)
+
+    url = await startServer(handler)
+    _, step = buildStep(url, tmp_path, fileSize=len(content), subworkerCount=1)
+
+    async with asyncio.timeout(9):
+        await runStep(step)
+
+    assert redirects == ["/expired", "/renewed"]
+    assert recoveredRanges == [f"bytes={firstBytes}-{len(content) - 1}"]
+    assert sha256((tmp_path / "test.bin").read_bytes()).hexdigest() == sha256(content).hexdigest()
+
+
+@pytest.mark.parametrize("canUseRangeRequests", [True, False])
+@pytest.mark.asyncio(loop_factories=["asyncio", "uvloop"])
+async def test_run_recovers_after_stalled_body(startServer, tmp_path, monkeypatch, canUseRangeRequests):
+    monkeypatch.setattr(httpTask, "STREAM_READ_TIMEOUT", 0.4)
+    monkeypatch.setattr(httpTask, "RETRY_DELAY", 0.05, raising=False)
+    content = buildFileContent(130_000)
+    firstBytes = 24_567
+    serveFile = buildRangeHandler(content)
+    stalled = asyncio.Event()
+    release = asyncio.Event()
+    recoveredRanges = []
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        if stalled.is_set():
+            recoveredRanges.append(request.headers.get("Range"))
+            return await serveFile(request)
+        response = web.StreamResponse(headers={"Content-Length": str(len(content))})
+        await response.prepare(request)
+        await response.write(content[:firstBytes])
+        stalled.set()
+        await release.wait()
+        return response
+
+    url = await startServer(handler)
+    task, step = buildStep(url, tmp_path, fileSize=len(content), subworkerCount=1,
+                           canUseRangeRequests=canUseRangeRequests)
+    try:
+        async with asyncio.timeout(4):
+            await runStep(step)
+    finally:
+        release.set()
+
+    assert task.status == TaskStatus.COMPLETED
+    assert recoveredRanges == [f"bytes={firstBytes}-{len(content) - 1}" if canUseRangeRequests else None]
+    assert sha256((tmp_path / "test.bin").read_bytes()).hexdigest() == sha256(content).hexdigest()
+
+
+async def test_pause_and_start_resumes_stalled_download(engine, startServer, tmp_path):
+    content = buildFileContent(180_000)
+    prefix = content[:32_769]
+    serveFile = buildRangeHandler(content)
+    release = asyncio.Event()
+    ranges = []
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        if rangeHeader := request.headers.get("Range"):
+            ranges.append(rangeHeader)
+            return await serveFile(request)
+        response = web.StreamResponse(headers={"Content-Length": str(len(content))})
+        await response.prepare(request)
+        await response.write(prefix)
+        await release.wait()
+        return response
+
+    url = await startServer(handler)
+    task, _ = buildStep(url, tmp_path, fileSize=len(content), subworkerCount=1)
+    output = Path(task.outputPath)
+    service = engine.taskService
+    assert service.add(task)
+    try:
+        await waitUntil(lambda: output.is_file() and output.read_bytes()[:len(prefix)] == prefix)
+        service.pause(task)
+        service.start(task)
+        await waitUntil(lambda: task.status == TaskStatus.COMPLETED)
+    finally:
+        release.set()
+
+    assert ranges == [f"bytes={len(prefix)}-{len(content) - 1}"]
+    assert output.read_bytes() == content
 
 
 async def test_run_writes_file_when_content_range_has_non_ascii_digits(startServer, tmp_path):

@@ -27,7 +27,7 @@ def _exceptionHook(exceptionType, value, tb):
 
 def setupEnvironment() -> None:
     from loguru import logger
-    logger.add(f"{APP_DATA_DIR}/GhostDownloader.log", rotation="512 KB", retention=5)
+    logger.add(f"{APP_DATA_DIR}/GhostDownloader.log", rotation="512 KB", retention=5, diagnose=False)
     sys.excepthook = _exceptionHook
 
     from app.config.cfg import cfg

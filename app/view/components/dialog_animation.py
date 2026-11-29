@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QEasingCurve, QPoint, QRect, Qt, QVariantAnimation
+from PySide6.QtCore import QEasingCurve, QPoint, QRect, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QRegion
 from PySide6.QtWidgets import QDialog, QWidget
 from qfluentwidgets.common.animation import FluentAnimation
@@ -56,6 +56,8 @@ class AnimationLayer(QWidget):
         for layer in dialog.findChildren(AnimationLayer, options=Qt.FindChildOption.FindDirectChildrenOnly):
             if layer is not self:
                 layer._animation.stop()
+                layer.hide()
+                layer.deleteLater()
         self._backdrop = self._buildBackdrop()
         self._animation.valueChanged.connect(self.update)
         self._animation.stateChanged.connect(self._onAnimationStateChanged)
@@ -68,6 +70,12 @@ class AnimationLayer(QWidget):
         # polish 会清掉这个属性，所以在 show 之后设置
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.raise_()
+        if not isClosing:
+            QTimer.singleShot(0, self, self._startOpening)
+
+    def _startOpening(self) -> None:
+        if self.isVisible():
+            self._run()
 
     def _run(self) -> None:
         self._maskColor = self._buildMaskColor()
@@ -149,11 +157,8 @@ class AnimationLayer(QWidget):
 
     def paintEvent(self, e) -> None:
         # 截面板时也会渲染到这一层
-        if self._isRenderingPanel:
+        if self._isRenderingPanel or self._panel.isNull():
             return
-        # 打开时等第一次绘制再截图，这时布局已排好
-        if self._panel.isNull():
-            self._run()
         maskOpacity, panelOpacity, panelOffset = self._toFrame(self._animation.currentValue())
         painter = QPainter(self)
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)

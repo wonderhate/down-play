@@ -13,7 +13,7 @@ def main() -> None:
     packages, modules = findIncludes()
     run([
         "--name=DownPlay", "--onedir", "--contents-directory=.",
-        "--console", "--hide-console=hide-early", "--noconfirm", "--noupx",
+        "--windowed", "--noconfirm", "--noupx",
         f"--distpath={work}", f"--workpath={work / 'work'}", f"--specpath={work}",
         f"--icon={assets / 'logo.ico'}",
         f"--add-data={assets / 'resources.rcc'}:app/assets",
