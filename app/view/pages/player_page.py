@@ -7,15 +7,16 @@ from dataclasses import asdict
 from pathlib import Path
 from time import monotonic
 
-from PySide6.QtCore import QPoint, QSettings, QSignalBlocker, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QSettings, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QFileDialog, QFrame, QHBoxLayout, QListWidget,
-    QListWidgetItem, QMenu, QPushButton, QSizePolicy, QSlider, QStackedLayout,
+    QApplication, QFileDialog, QFrame, QHBoxLayout,
+    QListWidgetItem, QMenu, QPushButton, QSizePolicy, QStackedLayout, QToolTip,
     QVBoxLayout, QWidget,
 )
 
 from app.config.paths import APP_DATA_DIR
+from app.platform.desktop import revealInFolder
 from app.player.clock import PlaybackClock
 from app.player.comments import DM_EXTENSIONS, Rule, bounded, number
 from app.player.controls import ClickSlider, DISPLAY_KEYS, Panel, clock, settings_from_data
@@ -25,8 +26,9 @@ from app.player.media import (
 )
 from app.player.mpv import Mpv, MpvError
 from app.player.overlay import Overlay
+from app.player.queue_view import QueueView
 from app.player.surface import VideoSurface
-from app.player.theme import BASE_STYLE, COLORS, icon_button, label, make_icon, primary
+from app.player.theme import BASE_STYLE, ElidedLabel, checkbox, icon_button, label, make_icon, primary
 
 RATES = (.25, .5, .75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3)
 PROGRESS_MAX = 100_000
@@ -37,6 +39,7 @@ IDLE_TICK_MS = 25
 
 class PlayerPage(QWidget):
     fullscreenRequested = Signal(bool)
+    returnRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -53,6 +56,7 @@ class PlayerPage(QWidget):
         self._isActive = True
         self._shouldResume = False
         self._isFullscreen = False
+        self._isSideOpen = self._store.value("sideOpen", True, type=bool)
         self._cursorPosition = QPoint()
         self._customFiles: tuple[Path, ...] = ()
         self._comments = []
@@ -73,22 +77,32 @@ class PlayerPage(QWidget):
         self._pointerTimer = QTimer(self, interval=50)
         self._idleTimer = QTimer(self, interval=3000, singleShot=True)
         self._idleTimer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._volumeTimer = QTimer(self, interval=300, singleShot=True)
         self._initWidget()
         self._initLayout()
         self._bind()
         self._refreshQueue()
         self._refreshTransport()
+        self._refreshSide()
 
     def _initWidget(self):
         self.setObjectName("PlayerPage")
-        self.setStyleSheet(BASE_STYLE % COLORS)
+        self.setStyleSheet(BASE_STYLE)
         self.setAcceptDrops(True)
-        self.heading = QWidget()
-        self.mediaTitle = label(self.tr("播放任务"), "title")
-        self.mediaTitle.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+        self.titleStart = QWidget(self)
+        self.titleEnd = QWidget(self)
+        self.backButton = QPushButton(self.tr("返回下载"))
+        self.backButton.setIcon(make_icon("back", 16))
+        self.backButton.setToolTip(self.tr("返回下载任务"))
+        self.previousButton = icon_button("chevron-left", self.tr("上一个视频"))
+        self.nextButton = icon_button("chevron-right", self.tr("下一个视频"))
         self.openButton = QPushButton(self.tr("打开视频"))
         self.openButton.setIcon(make_icon("folder", 16))
         self.openButton.setToolTip(self.tr("打开本地视频（Ctrl+O）"))
+        self.openButton.setProperty("plain", True)
+        self.sideButton = icon_button("panel", self.tr("切换右侧栏"), checkable=True)
+        self.moreButton = icon_button("more", self.tr("播放菜单"))
 
         self.stage = QWidget()
         self.stage.setObjectName("playerStage")
@@ -97,14 +111,24 @@ class PlayerPage(QWidget):
         self.blank = QWidget(self.stage)
         self.blank.setObjectName("blank")
         self.blankIcon = label()
-        self.blankIcon.setPixmap(make_icon("screen", 54, "accent").pixmap(54, 54))
-        self.blankTitle = label(self.tr("将视频拖到这里"), "emptyTitle")
-        self.blankText = label(self.tr("也可以从已完成的下载直接开始播放。"), "muted")
+        self.blankIcon.setPixmap(make_icon("screen", 38, "muted").pixmap(38, 38))
+        self.blankTitle = label(self.tr("播放本地视频"), "emptyTitle")
+        self.blankText = label(self.tr("将视频拖到这里，或从已完成的下载打开。"), "muted")
         self.blankText.setWordWrap(True)
+        self.blankText.setMaximumWidth(385)
         self.blankText.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.blankText.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        self.blankOpenButton = primary(self.tr("打开视频"))
+        self.blankOpenButton.setAccessibleName(self.tr("打开本地视频文件"))
+        self.sideGrip = icon_button("chevron-right", self.tr("切换右侧栏"))
+        self.sideGrip.setObjectName("sideGrip")
+        self.sideGrip.setParent(self.stage)
+        self.sideGrip.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        self.sideGrip.setFixedSize(23, 49)
+        self.sideGrip.setIconSize(QSize(16, 16))
 
         self.side = QWidget()
-        self.side.setFixedWidth(340)
+        self.side.setFixedWidth(312)
         self.panel = Panel(self.settings, self.side)
         self.panel.proxy.favorite_key = commentKey
         self.panel.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
@@ -112,109 +136,174 @@ class PlayerPage(QWidget):
         self.queuePage.setObjectName("panelPage")
         self.panel.tabs.insertTab(QUEUE_TAB, self.queuePage, self.tr("播放队列"))
         self.panel.tabs.setCurrentIndex(QUEUE_TAB)
-        self.queue = QListWidget()
-        self.queue.setObjectName("queue")
-        self.queue.setAccessibleName(self.tr("播放队列"))
-        self.queue.setAlternatingRowColors(False)
-        self.queue.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.queueEmpty = label(self.tr("打开视频后，视频会出现在这里。"), "hint")
-        self.queueEmpty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.autoNext = QCheckBox(self.tr("自动播放下一项"))
-        self.autoNext.setChecked(self._store.value("autoNext", True, type=bool))
+        self.queueHeader = QWidget()
+        self.mediaTitle = ElidedLabel("title", wrap=True)
+        self.mediaDetails = label("", "muted")
+        self.sourceStatus = ElidedLabel("muted")
         self.importButton = QPushButton(self.tr("导入弹幕"))
-        self.sourceStatus = label(self.tr("支持 XML、ASS、JSON 和 Protobuf 弹幕"), "muted")
-        self.sourceStatus.setWordWrap(True)
+        self.importButton.setIcon(make_icon("import", 15))
+        self.importButton.setProperty("plain", True)
+        self.revealButton = QPushButton(self.tr("文件位置"))
+        self.revealButton.setIcon(make_icon("folder", 15))
+        self.revealButton.setProperty("plain", True)
+        self.queue = QueueView()
+        self.queue.setAccessibleName(self.tr("播放队列"))
+        self.queue.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.queueEmpty = label(self.tr("还没有视频"), "muted")
+        self.queueEmpty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.queueCount = label("", "muted")
+        self.autoNext = checkbox(self.tr("自动播放下一项"))
+        self.autoNext.setChecked(self._store.value("autoNext", True, type=bool))
 
         self.transport = QFrame()
         self.transport.setObjectName("transport")
         self.transport.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
-        self.progress = ClickSlider(Qt.Orientation.Horizontal)
+        self.progress = ClickSlider(Qt.Orientation.Horizontal, timeline=True)
         self.progress.setAccessibleName(self.tr("播放进度"))
-        self.progress.setToolTip(self.tr("播放进度，上方短柱表示弹幕密度"))
-        self.progress.setMinimumHeight(22)
+        self.progress.setToolTip(self.tr("播放进度，上方曲线表示弹幕密度"))
+        self.progress.setFixedHeight(24)
         self.progress.setRange(0, PROGRESS_MAX)
         self.playButton = icon_button("play", self.tr("播放 / 暂停（空格）"))
-        self.previousButton = icon_button("previous", self.tr("上一项"))
-        self.nextButton = icon_button("next", self.tr("下一项"))
         self.playTime = label("00:00 / —:—", "time")
         self.danmakuButton = icon_button("danmaku", self.tr("弹幕开关（D）"), checkable=True)
-        self.panelButton = icon_button("panel", self.tr("弹幕设置"), checkable=True)
+        self.panelButton = icon_button("adjust", self.tr("弹幕设置"), checkable=True)
         self.queueButton = icon_button("queue", self.tr("播放队列"))
         self.queueButton.hide()
-        self.rateButton = QPushButton("1×")
+        self.rateButton = QPushButton(self.tr("倍速"))
         self.rateButton.setToolTip(self.tr("播放速度"))
         self.rateButton.setAccessibleName(self.tr("播放速度"))
-        self.rateButton.setMinimumWidth(49)
+        self.rateButton.setProperty("plain", True)
+        self.rateButton.setFixedSize(46, 34)
         self.volumeButton = icon_button("sound", self.tr("静音（M）"))
-        self.volume = QSlider(Qt.Orientation.Horizontal)
-        self.volume.setObjectName("volume")
+        self.volumeFlyout = QFrame(self.stage)
+        self.volumeFlyout.setObjectName("volumeFlyout")
+        self.volumeFlyout.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        self.volumeFlyout.setFixedSize(148, 38)
+        self.volumeFlyout.hide()
+        self.volume = ClickSlider(Qt.Orientation.Horizontal)
         self.volume.setAccessibleName(self.tr("音量"))
         self.volume.setRange(0, 100)
         self.volume.setValue(self._store.value("volume", 75, type=int))
-        self.volume.setFixedWidth(63)
+        self.volumeReading = label("", "time")
+        self.volumeReading.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.volumeReading.setFixedWidth(34)
         self.fullButton = icon_button("full", self.tr("全屏（F）"))
 
     def _initLayout(self):
-        headingLayout = QHBoxLayout(self.heading)
-        headingLayout.setContentsMargins(0, 0, 0, 0)
-        headingLayout.addWidget(self.mediaTitle, 1)
-        headingLayout.addWidget(self.openButton)
+        titleStartLayout = QHBoxLayout(self.titleStart)
+        titleStartLayout.setContentsMargins(11, 0, 0, 0)
+        titleStartLayout.setSpacing(2)
+        titleStartLayout.addWidget(self.backButton)
+        titleStartLayout.addSpacing(5)
+        titleStartLayout.addWidget(self.previousButton)
+        titleStartLayout.addWidget(self.nextButton)
+        titleEndLayout = QHBoxLayout(self.titleEnd)
+        titleEndLayout.setContentsMargins(0, 0, 9, 0)
+        titleEndLayout.setSpacing(2)
+        titleEndLayout.addWidget(self.openButton)
+        titleEndLayout.addWidget(self.sideButton)
+        titleEndLayout.addWidget(self.moreButton)
 
         blankLayout = QVBoxLayout(self.blank)
         blankLayout.setContentsMargins(24, 24, 24, 24)
+        blankLayout.setSpacing(0)
         blankLayout.addStretch()
         blankLayout.addWidget(self.blankIcon, alignment=Qt.AlignmentFlag.AlignHCenter)
-        blankLayout.addSpacing(5)
+        blankLayout.addSpacing(15)
         blankLayout.addWidget(self.blankTitle, alignment=Qt.AlignmentFlag.AlignHCenter)
-        blankLayout.addWidget(self.blankText)
+        blankLayout.addSpacing(7)
+        blankLine = QHBoxLayout()
+        blankLine.addStretch(1)
+        blankLine.addWidget(self.blankText, 3)
+        blankLine.addStretch(1)
+        blankLayout.addLayout(blankLine)
+        blankLayout.addSpacing(19)
+        blankLayout.addWidget(self.blankOpenButton, alignment=Qt.AlignmentFlag.AlignHCenter)
         blankLayout.addStretch()
         self.stageLayout = QStackedLayout(self.stage)
         self.stageLayout.setContentsMargins(0, 0, 0, 0)
         self.stageLayout.addWidget(self.blank)
         self.stageLayout.addWidget(self.surface)
 
+        headerLayout = QVBoxLayout(self.queueHeader)
+        headerLayout.setContentsMargins(6, 5, 6, 7)
+        headerLayout.setSpacing(5)
+        headerLayout.addWidget(self.mediaTitle)
+        headerLayout.addWidget(self.mediaDetails)
+        headerLayout.addWidget(self.sourceStatus)
+        headerActions = QHBoxLayout()
+        headerActions.setSpacing(8)
+        headerActions.addWidget(self.importButton)
+        headerActions.addWidget(self.revealButton)
+        headerActions.addStretch()
+        headerLayout.addLayout(headerActions)
+        self.queueHeader.hide()
+        self.queueDivider = QFrame()
+        self.queueDivider.setProperty("role", "divider")
+        self.queueDivider.setFixedHeight(1)
+        self.queueDivider.hide()
         queueLayout = QVBoxLayout(self.queuePage)
-        queueLayout.setContentsMargins(11, 10, 11, 12)
+        queueLayout.setContentsMargins(9, 11, 9, 9)
         queueLayout.setSpacing(8)
+        queueLayout.addWidget(self.queueHeader)
+        queueLayout.addWidget(self.queueDivider)
         queueLayout.addWidget(self.queue, 1)
         queueLayout.addWidget(self.queueEmpty, 1)
-        queueLayout.addWidget(self.autoNext)
-        queueLayout.addWidget(self.importButton)
-        queueLayout.addWidget(self.sourceStatus)
+        footerLine = QFrame()
+        footerLine.setProperty("role", "divider")
+        footerLine.setFixedHeight(1)
+        queueLayout.addWidget(footerLine)
+        footer = QHBoxLayout()
+        footer.setContentsMargins(5, 0, 5, 0)
+        footer.addWidget(self.queueCount, 1)
+        footer.addWidget(self.autoNext)
+        queueLayout.addLayout(footer)
         self.sideLayout = QVBoxLayout(self.side)
         self.sideLayout.setContentsMargins(0, 0, 0, 0)
         self.sideLayout.addWidget(self.panel)
 
         transportLayout = QVBoxLayout(self.transport)
-        transportLayout.setContentsMargins(8, 3, 8, 4)
-        transportLayout.setSpacing(2)
+        transportLayout.setContentsMargins(9, 0, 9, 4)
+        transportLayout.setSpacing(0)
         transportLayout.addWidget(self.progress)
         row = QHBoxLayout()
-        row.setSpacing(3)
-        for control in (self.playButton, self.previousButton, self.nextButton, self.playTime):
-            row.addWidget(control)
+        row.setSpacing(2)
+        row.addWidget(self.playButton)
+        row.addSpacing(4)
+        row.addWidget(self.playTime)
         row.addStretch(1)
-        for control in (
-            self.queueButton, self.danmakuButton, self.panelButton, self.rateButton,
-            self.volumeButton, self.volume, self.fullButton,
-        ):
+        row.addWidget(self.danmakuButton)
+        row.addWidget(self.panelButton)
+        row.addStretch(1)
+        for control in (self.queueButton, self.rateButton, self.volumeButton, self.fullButton):
             row.addWidget(control)
         transportLayout.addLayout(row)
 
+        volumeLayout = QHBoxLayout(self.volumeFlyout)
+        volumeLayout.setContentsMargins(5, 4, 10, 4)
+        volumeLayout.setSpacing(1)
+        volumeLayout.addWidget(self.volume, 1)
+        volumeLayout.addWidget(self.volumeReading)
+
         self.leftLayout = QVBoxLayout()
-        self.leftLayout.setSpacing(8)
-        self.leftLayout.addWidget(self.heading)
+        self.leftLayout.setSpacing(0)
         self.leftLayout.addWidget(self.stage, 1)
         self.leftLayout.addWidget(self.transport)
         self.rootLayout = QHBoxLayout(self)
-        self.rootLayout.setContentsMargins(16, 10, 16, 13)
-        self.rootLayout.setSpacing(14)
+        self.rootLayout.setContentsMargins(0, 0, 0, 0)
+        self.rootLayout.setSpacing(0)
         self.rootLayout.addLayout(self.leftLayout, 1)
         self.rootLayout.addWidget(self.side)
 
     def _bind(self):
+        self.backButton.clicked.connect(self.returnRequested)
         self.openButton.clicked.connect(self._openDialog)
+        self.blankOpenButton.clicked.connect(self._openDialog)
+        self.sideButton.clicked.connect(self._toggleSide)
+        self.sideGrip.clicked.connect(self._toggleSide)
+        self.moreButton.clicked.connect(self._openPlayerMenu)
         self.importButton.clicked.connect(self._importDialog)
+        self.revealButton.clicked.connect(self._revealMedia)
         self.queue.itemActivated.connect(self._playItem)
         self.queue.itemClicked.connect(self._playItem)
         self.queue.customContextMenuRequested.connect(self._openQueueMenu)
@@ -228,6 +317,7 @@ class PlayerPage(QWidget):
         self.surface.doubleClicked.connect(self.toggleFullscreen)
         self.surface.menuRequested.connect(self._openSurfaceMenu)
         self.surface.wheelMoved.connect(lambda steps: self.volume.setValue(self.volume.value() + steps * 5))
+        self.surface.visibilityChanged.connect(self._placeOverlays)
         self.playButton.clicked.connect(self.togglePause)
         self.previousButton.clicked.connect(lambda: self._playAdjacent(-1))
         self.nextButton.clicked.connect(lambda: self._playAdjacent(1))
@@ -236,7 +326,12 @@ class PlayerPage(QWidget):
         self.queueButton.clicked.connect(lambda: self._showPanel(QUEUE_TAB))
         self.rateButton.clicked.connect(self._openRateMenu)
         self.volume.valueChanged.connect(self._setVolume)
+        self.volume.sliderReleased.connect(self._scheduleVolumeHide)
         self.volumeButton.clicked.connect(self._toggleMute)
+        self.volumeButton.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.volumeButton.customContextMenuRequested.connect(self._focusVolume)
+        for widget in (self.stage, self.volumeButton, self.volumeFlyout, self.volume):
+            widget.installEventFilter(self)
         self.fullButton.clicked.connect(self.toggleFullscreen)
         self.progress.sliderPressed.connect(self._startSeek)
         self.progress.sliderReleased.connect(self._finishSeek)
@@ -244,6 +339,16 @@ class PlayerPage(QWidget):
         self._tickTimer.timeout.connect(self._tick)
         self._pointerTimer.timeout.connect(self._pollPointer)
         self._idleTimer.timeout.connect(self._hideFullscreenControls)
+        self._volumeTimer.timeout.connect(self._hideVolume)
+        focusOrder = (
+            self.backButton, self.previousButton, self.nextButton, self.openButton, self.sideButton,
+            self.moreButton, self.blankOpenButton, self.surface, self.progress, self.playButton,
+            self.danmakuButton, self.panelButton, self.queueButton, self.rateButton,
+            self.volumeButton, self.fullButton, self.panel.tabs.tabBar(),
+            self.importButton, self.revealButton, self.queue, self.autoNext,
+        )
+        for before, after in zip(focusOrder, focusOrder[1:]):
+            QWidget.setTabOrder(before, after)
         app = QApplication.instance()
         app.aboutToQuit.connect(self.shutdown)
         shortcut = QShortcut(QKeySequence("Ctrl+O"), self)
@@ -258,6 +363,7 @@ class PlayerPage(QWidget):
             ("Right", lambda: self.seek(self._position + 5)),
             ("Up", lambda: self.volume.setValue(self.volume.value() + 5)),
             ("Down", lambda: self.volume.setValue(self.volume.value() - 5)),
+            ("V", self._focusVolume),
         ):
             shortcut = QShortcut(QKeySequence(key), self.surface)
             shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
@@ -282,7 +388,7 @@ class PlayerPage(QWidget):
         paths = list(dict.fromkeys(Path(path).resolve() for path in paths))
         paths = [path for path in paths if isVideo(path) and path.is_file()]
         if not paths:
-            self._setStatus(self.tr("找不到可播放的视频文件。"))
+            self._showFileStatus(self.tr("找不到可播放的视频文件。"))
             return
         self._paths = list(dict.fromkeys([*self._paths, *paths]))[-500:]
         self._saveQueue()
@@ -292,13 +398,15 @@ class PlayerPage(QWidget):
 
     def _play(self, path: Path):
         if not path.is_file():
-            self._setStatus(self.tr("视频文件已移动或删除。") + "\n" + str(path))
+            self._showFileStatus(self.tr("视频文件已移动或删除。"))
             return
         if self._mediaPath == path and self._ready:
             if self._isAtEnd:
                 self.seek(0)
             self._mpv.set("pause", False)
             return
+
+        self.queue.invalidatePreview(path)
 
         self._saveMedia()
         self._mediaPath = path
@@ -319,6 +427,7 @@ class PlayerPage(QWidget):
         self._setStatus(self.tr("正在查找同名弹幕…"))
         self.blankTitle.setText(self.tr("正在打开视频"))
         self.blankText.setText(path.name)
+        self.blankText.setToolTip("")
         self.stageLayout.setCurrentWidget(self.blank)
         self._refreshTitle()
         self._refreshQueueSelection()
@@ -353,8 +462,15 @@ class PlayerPage(QWidget):
             self._overlay.clear()
         self.blankTitle.setText(self.tr("视频无法播放"))
         self.blankText.setText(detail)
+        self.blankText.setToolTip(detail)
         self.stageLayout.setCurrentWidget(self.blank)
         self._refreshTransport()
+
+    def _showFileStatus(self, text):
+        if self.stageLayout.currentWidget() is self.blank:
+            self.blankText.setText(text)
+        else:
+            QToolTip.showText(self.stage.mapToGlobal(QPoint(16, 16)), text, self.stage)
 
     def _saveMedia(self):
         if self._mediaPath is None:
@@ -400,8 +516,7 @@ class PlayerPage(QWidget):
         self._setStatus(status, "\n".join(result.errors))
 
     def _setStatus(self, text, detail=""):
-        self.sourceStatus.setText(text)
-        self.sourceStatus.setToolTip(detail or text)
+        self.sourceStatus.setCaption(text, detail)
 
     def _refreshOverlay(self):
         if self._overlay is None:
@@ -435,6 +550,7 @@ class PlayerPage(QWidget):
                 if current and os.path.normcase(current) == os.path.normcase(str(self._mediaPath)):
                     self._ready = True
                     self._duration = max(0, number(self._mpv.get("duration")))
+                    self._refreshMediaDetails()
                     self._refreshActivity()
                     self.stageLayout.setCurrentWidget(self.surface)
                     if self._isActive:
@@ -491,7 +607,9 @@ class PlayerPage(QWidget):
         if now - self._lastUpdate >= .1:
             self._lastUpdate = now
             self._duration = max(0, number(properties.get("duration"), self._duration))
-            self.rateButton.setText(f"{self._rate:g}×")
+            speed = self.tr("倍速") if self._rate == 1 else f"{self._rate:g}×"
+            if self.rateButton.text() != speed:
+                self.rateButton.setText(speed)
             if not self._isSeeking:
                 self._refreshProgress()
             if abs(self._position - self._lastListTime) >= .4:
@@ -590,8 +708,57 @@ class PlayerPage(QWidget):
         self._refreshVolume()
 
     def _refreshVolume(self):
+        self.volumeReading.setText(f"{self.volume.value()}%")
         self.volume.setToolTip(self.tr("音量 {volume}%").format(volume=self.volume.value()))
+        description = self.tr("取消静音") if self._muted else self.tr("静音")
+        self.volumeButton.setAccessibleName(description)
+        self.volumeButton.setToolTip(self.tr("{action}（M），右键调整音量").format(action=description))
         self.volumeButton.setIcon(make_icon("mute" if self._muted or self.volume.value() == 0 else "sound"))
+
+    def _openVolume(self):
+        if self._isFullscreen and not self.transport.isVisible():
+            self._showFullscreenControls()
+        if self._isFullscreen:
+            self._idleTimer.start()
+        self._placeVolume()
+        self._volumeTimer.stop()
+        self.volumeFlyout.show()
+        self.volumeFlyout.raise_()
+
+    def _focusVolume(self):
+        self._openVolume()
+        self.volume.setFocus(Qt.FocusReason.ShortcutFocusReason)
+
+    def _placeVolume(self):
+        bottom = self.transport.mapToGlobal(QPoint(self.volumeButton.geometry().center().x(), 0))
+        anchor = self.stage.mapFromGlobal(bottom)
+        width = self.volumeFlyout.width()
+        self.volumeFlyout.move(
+            bounded(anchor.x() - width // 2, 4, max(4, self.stage.width() - width - 4)),
+            max(4, anchor.y() - self.volumeFlyout.height()),
+        )
+
+    def _hideVolume(self):
+        if not self.volume.isSliderDown() and not self.volume.hasFocus():
+            self.volumeFlyout.hide()
+
+    def _scheduleVolumeHide(self):
+        if not self.volumeFlyout.underMouse():
+            self._volumeTimer.start()
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if watched is self.stage and kind == QEvent.Type.Resize:
+            QTimer.singleShot(0, self._placeOverlays)
+        elif watched is self.volumeButton and kind == QEvent.Type.Enter:
+            self._openVolume()
+        elif watched is self.volumeFlyout and kind == QEvent.Type.Enter:
+            self._volumeTimer.stop()
+        elif watched in (self.volumeButton, self.volumeFlyout) and kind == QEvent.Type.Leave:
+            self._volumeTimer.start()
+        elif watched is self.volume and kind == QEvent.Type.FocusOut:
+            self._volumeTimer.start()
+        return super().eventFilter(watched, event)
 
     def _openRateMenu(self):
         menu = QMenu(self)
@@ -609,12 +776,14 @@ class PlayerPage(QWidget):
         self.fullButton.setEnabled(self._ready or self._isFullscreen)
         self.progress.setEnabled(self._ready and self._duration > 0)
         self.importButton.setEnabled(self._mediaPath is not None)
+        self.revealButton.setEnabled(self._mediaPath is not None and self._mediaPath.is_file())
         self.playButton.setIcon(make_icon("play" if self._paused else "pause"))
         self._refreshDanmakuButton()
         self._refreshVolume()
         self._refreshProgress()
 
     def _refreshProgress(self):
+        self.progress.duration = self._duration
         with QSignalBlocker(self.progress):
             self.progress.setValue(round(PROGRESS_MAX * self._position / self._duration) if self._duration else 0)
         self.playTime.setText(f"{clock(self._position)} / {clock(self._duration or None)}")
@@ -628,25 +797,40 @@ class PlayerPage(QWidget):
         ))
 
     def _refreshTitle(self):
-        title = self._mediaPath.name if self._mediaPath else self.tr("播放任务")
-        self.mediaTitle.setToolTip(str(self._mediaPath) if self._mediaPath else "")
-        self.mediaTitle.setText(self.mediaTitle.fontMetrics().elidedText(
-            title, Qt.TextElideMode.ElideMiddle, max(120, self.mediaTitle.width()),
-        ))
+        hasMedia = self._mediaPath is not None
+        self.queueHeader.setVisible(hasMedia)
+        self.queueDivider.setVisible(hasMedia)
+        if hasMedia:
+            self.mediaTitle.setCaption(self._mediaPath.name, str(self._mediaPath))
+            self._refreshMediaDetails()
+
+    def _refreshMediaDetails(self):
+        parts = [self._mediaPath.suffix.lstrip(".").upper()]
+        if self._duration:
+            parts.append(clock(self._duration))
+        self.mediaDetails.setText("    ".join(parts))
+
+    def _revealMedia(self):
+        if self._mediaPath is not None and self._mediaPath.is_file():
+            revealInFolder(self._mediaPath)
 
     def _refreshQueue(self):
         self.queue.clear()
         for path in self._paths:
-            item = QListWidgetItem(make_icon("play", 15), path.name)
+            item = QListWidgetItem(path.name)
             item.setData(Qt.ItemDataRole.UserRole, str(path))
             item.setToolTip(str(path))
             self.queue.addItem(item)
-        self.queue.setVisible(bool(self._paths))
-        self.queueEmpty.setVisible(not self._paths)
+        hasQueue = bool(self._paths)
+        self.queue.setVisible(hasQueue)
+        self.queueEmpty.setVisible(not hasQueue)
+        self.queueCount.setText(self.tr("{count} 个视频").format(count=len(self._paths)))
         self._refreshQueueSelection()
+        self.queue.refreshPreviews()
 
     def _refreshQueueSelection(self):
         index = self._paths.index(self._mediaPath) if self._mediaPath in self._paths else -1
+        self.queue.setPlaying(self._mediaPath)
         self.queue.setCurrentRow(index)
         self.previousButton.setEnabled(index > 0)
         self.nextButton.setEnabled(0 <= index < len(self._paths) - 1)
@@ -676,10 +860,22 @@ class PlayerPage(QWidget):
         path = Path(item.data(Qt.ItemDataRole.UserRole))
         menu = QMenu(self)
         menu.addAction(self.tr("播放"), lambda: self._play(path))
+        reveal = menu.addAction(self.tr("文件位置"), lambda: revealInFolder(path))
+        reveal.setEnabled(path.is_file())
         remove = menu.addAction(self.tr("从播放队列移除"))
         if menu.exec(self.queue.viewport().mapToGlobal(position)) is remove:
             self._paths.remove(path)
             self._saveQueue()
+
+    def _openPlayerMenu(self):
+        menu = QMenu(self)
+        menu.addAction(self.tr("打开视频…"), self._openDialog)
+        importAction = menu.addAction(self.tr("导入弹幕…"), self._importDialog)
+        importAction.setEnabled(self._mediaPath is not None)
+        menu.addSeparator()
+        menu.addAction(self.tr("弹幕设置"), lambda: self._showPanel(DISPLAY_TAB))
+        menu.addAction(self.tr("收起右侧栏") if self._isSideOpen else self.tr("展开右侧栏"), self._toggleSide)
+        menu.exec(self.moreButton.mapToGlobal(self.moreButton.rect().bottomLeft()))
 
     def _openSurfaceMenu(self, position, globalPosition):
         comment = self._overlay.hit(position, self.surface) if self._overlay is not None else None
@@ -716,8 +912,28 @@ class PlayerPage(QWidget):
             self._setSetting("rules", [*self.settings.rules, rule])
 
     def _refreshPanelButton(self):
-        with QSignalBlocker(self.panelButton):
-            self.panelButton.setChecked(self.panel.isVisible() and self.panel.tabs.currentIndex() == DISPLAY_TAB)
+        isOpen = self.panel.isVisible() and self.panel.tabs.currentIndex() == DISPLAY_TAB
+        self.panelButton.setChecked(isOpen)
+        self.panelButton.setIcon(make_icon("adjust", color="accent" if isOpen else "text"))
+
+    def _toggleSide(self):
+        self._isSideOpen = not self._isSideOpen
+        self._store.setValue("sideOpen", self._isSideOpen)
+        self._refreshSide()
+
+    def _refreshSide(self):
+        self.side.setVisible(self._isSideOpen and not self._isFullscreen)
+        self.sideGrip.setVisible(not self._isFullscreen)
+        self.sideButton.setChecked(self._isSideOpen)
+        self.sideButton.setIcon(make_icon("panel", color="accent" if self._isSideOpen else "text"))
+        description = self.tr("收起右侧栏") if self._isSideOpen else self.tr("展开右侧栏")
+        self.sideButton.setToolTip(description)
+        self.sideButton.setAccessibleName(description)
+        self.sideGrip.setIcon(make_icon("chevron-right" if self._isSideOpen else "chevron-left", 16))
+        self.sideGrip.setAccessibleName(description + self.tr("（视频区）"))
+        self.sideGrip.setToolTip(description)
+        self._refreshPanelButton()
+        self._placeOverlays()
 
     def _showPanel(self, tab):
         wasOpen = self.panel.isVisible() and self.panel.tabs.currentIndex() == tab
@@ -726,6 +942,8 @@ class PlayerPage(QWidget):
             self._showFullscreenControls()
             self.panel.setVisible(not wasOpen)
             self._placeOverlays()
+        elif not self._isSideOpen:
+            self._toggleSide()
         self._refreshPanelButton()
 
     def toggleFullscreen(self):
@@ -736,22 +954,20 @@ class PlayerPage(QWidget):
         if enabled == self._isFullscreen:
             return
         self._isFullscreen = enabled
-        self.transport.setProperty("fullscreen", enabled)
-        self.transport.style().unpolish(self.transport)
-        self.transport.style().polish(self.transport)
+        self.volumeFlyout.hide()
         self.fullButton.setIcon(make_icon("restore" if enabled else "full"))
         self.fullButton.setToolTip(self.tr("退出全屏（Esc）") if enabled else self.tr("全屏（F）"))
         self.fullButton.setAccessibleName(self.fullButton.toolTip())
         self.queueButton.setVisible(enabled)
-        self.heading.setVisible(not enabled)
-        self.side.setVisible(not enabled)
+        self.panel.setProperty("flyout", enabled)
+        self.panel.style().unpolish(self.panel)
+        self.panel.style().polish(self.panel)
         if enabled:
             self.sideLayout.removeWidget(self.panel)
             self.panel.setParent(self.stage)
             self.panel.hide()
             self.leftLayout.removeWidget(self.transport)
             self.transport.setParent(self.stage)
-            self.rootLayout.setContentsMargins(0, 0, 0, 0)
             self._cursorPosition = QCursor.pos()
             self._pointerTimer.start()
             self._showFullscreenControls()
@@ -760,29 +976,34 @@ class PlayerPage(QWidget):
             self._pointerTimer.stop()
             self.stage.unsetCursor()
             self.surface.unsetCursor()
-            self.rootLayout.setContentsMargins(16, 10, 16, 13)
             self.leftLayout.addWidget(self.transport)
             self.sideLayout.addWidget(self.panel)
             self.panel.show()
             self.transport.show()
-        self._refreshPanelButton()
+        self._refreshSide()
         QTimer.singleShot(0, self._placeOverlays)
         if self._ready:
             self.surface.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _placeOverlays(self):
-        if not self._isFullscreen:
-            return
         width = self.stage.width()
         height = self.stage.height()
-        toolbarHeight = self.transport.sizeHint().height()
-        self.transport.setGeometry(0, height - toolbarHeight, width, toolbarHeight)
-        self.transport.raise_()
-        if self.panel.isVisible():
-            panelWidth = min(390, width - 32)
-            panelHeight = min(576, height - toolbarHeight - 32)
-            self.panel.setGeometry(width - panelWidth - 18, height - panelHeight - toolbarHeight - 12, panelWidth, panelHeight)
-            self.panel.raise_()
+        if self._isFullscreen:
+            toolbarHeight = self.transport.sizeHint().height()
+            self.transport.setGeometry(0, height - toolbarHeight, width, toolbarHeight)
+            self.transport.raise_()
+            if self.panel.isVisible():
+                panelWidth = min(360, width - 32)
+                panelHeight = min(560, height - toolbarHeight - 24)
+                self.panel.setGeometry(width - panelWidth - 12, height - panelHeight - toolbarHeight - 10,
+                                       panelWidth, panelHeight)
+                self.panel.raise_()
+        else:
+            self.sideGrip.move(width - self.sideGrip.width(), (height - self.sideGrip.height()) // 2)
+            self.sideGrip.raise_()
+        if self.volumeFlyout.isVisible():
+            self._placeVolume()
+            self.volumeFlyout.raise_()
 
     def _showFullscreenControls(self):
         self.stage.unsetCursor()
@@ -792,10 +1013,12 @@ class PlayerPage(QWidget):
         self._idleTimer.start()
 
     def _hideFullscreenControls(self):
-        if self._isSeeking or QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
+        if (self._isSeeking or self.volume.isSliderDown() or QApplication.activePopupWidget() is not None
+                or QApplication.activeModalWidget() is not None):
             self._idleTimer.start()
             return
         self.panel.hide()
+        self.volumeFlyout.hide()
         self.transport.hide()
         self._refreshPanelButton()
         self.stage.setCursor(Qt.CursorShape.BlankCursor)
@@ -810,13 +1033,20 @@ class PlayerPage(QWidget):
             self._showFullscreenControls()
 
     def _onEscape(self):
-        if self._isFullscreen:
+        if self.volumeFlyout.isVisible() and self.volume.hasFocus():
+            self.volumeFlyout.hide()
+            self.volumeButton.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        elif self._isFullscreen:
             self.toggleFullscreen()
 
     def setActive(self, active):
         if self._isActive == active:
             return
         self._isActive = active
+        if active:
+            QTimer.singleShot(0, self._refreshPanelButton)
+        else:
+            self.volumeFlyout.hide()
         if self._mpv is not None:
             if active:
                 if self._shouldResume:
@@ -829,8 +1059,8 @@ class PlayerPage(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._refreshTitle()
-        QTimer.singleShot(0, self._placeOverlays)
+        if not self._isFullscreen:
+            self.side.setFixedWidth(bounded(round(self.width() * .225), 300, 380))
 
     def _dropPaths(self, event):
         return [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
@@ -861,6 +1091,8 @@ class PlayerPage(QWidget):
         self._tickTimer.stop()
         self._pointerTimer.stop()
         self._idleTimer.stop()
+        self._volumeTimer.stop()
+        self.queue.shutdown()
         self._saveMedia()
         self._store.sync()
         self._commentsPool.shutdown(wait=False, cancel_futures=True)

@@ -5,20 +5,20 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QAbstractTableModel, QModelIndex, QPointF, QRectF, QSignalBlocker, QSortFilterProxyModel, Qt, Signal,
+    QAbstractTableModel, QEvent, QModelIndex, QPointF, QRectF, QSignalBlocker, QSortFilterProxyModel, Qt, Signal,
 )
-from PySide6.QtGui import QColor, QFontDatabase, QPainter, QPen
+from PySide6.QtGui import QColor, QFontDatabase, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+    QAbstractItemView, QButtonGroup, QDoubleSpinBox, QFileDialog,
     QFrame, QHBoxLayout, QHeaderView, QLineEdit, QListWidget, QListWidgetItem, QMenu,
-    QPushButton, QScrollArea, QSlider, QSpinBox, QStyle, QTabWidget, QTableView, QToolButton,
+    QPushButton, QScrollArea, QSlider, QSpinBox, QStyle, QTabWidget, QTableView, QToolButton, QToolTip,
     QVBoxLayout, QWidget,
 )
 import regex
 
 from .comments import Filter, Rule, TYPE_LABELS, bounded, compile_rule, normalized
 from .layout import Settings
-from .theme import COLORS, label
+from .theme import COLORS, PlayerComboBox, checkbox, label
 
 
 SLIDERS = {
@@ -115,9 +115,12 @@ def sent_date(comment):
 class ClickSlider(QSlider):
     inset = 8
 
-    def __init__(self, orientation, parent=None):
+    def __init__(self, orientation, parent=None, *, timeline=False):
         super().__init__(orientation, parent)
         self._activity = ()
+        self._isTimeline = timeline
+        self._isHovered = False
+        self.duration = 0.0
 
     def setActivity(self, values):
         self._activity = values
@@ -131,31 +134,54 @@ class ClickSlider(QSlider):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        center = self.height() / 2
+        center = self.height() - 6 if self._isTimeline else self.height() / 2
         span = max(1, self.width() - 2 * self.inset)
         if self._activity:
-            center += 3
-            width = span / len(self._activity)
-            tone = QColor(COLORS["accent"])
-            tone.setAlpha(130)
-            painter.setBrush(tone)
+            step = span / len(self._activity)
+            base = center - 1.5
+            shape = QPainterPath(QPointF(self.inset, base))
             for index, intensity in enumerate(self._activity):
-                height = (center - 5) * intensity
-                if height > 0:
-                    painter.drawRect(QRectF(self.inset + index * width, center - 3 - height, width * .72, height))
+                point = QPointF(self.inset + (index + .5) * step, base - (center - 6) * intensity)
+                previous = shape.currentPosition()
+                midpoint = (previous.x() + point.x()) / 2
+                shape.cubicTo(midpoint, previous.y(), midpoint, point.y(), point.x(), point.y())
+            shape.lineTo(self.inset + span, base)
+            shape.closeSubpath()
+            painter.fillPath(shape, QColor(COLORS["divider"]))
         value_span = self.maximum() - self.minimum()
         fill = span * (self.sliderPosition() - self.minimum()) / max(1, value_span)
         accent = QColor(COLORS["accent" if self.isEnabled() else "faint"])
-        painter.setBrush(QColor(COLORS["line"]))
-        painter.drawRoundedRect(QRectF(self.inset, center - 2, span, 4), 2, 2)
+        hasHandle = self.isEnabled() and (
+            not self._isTimeline or self._isHovered or self.hasFocus() or self.isSliderDown()
+        )
+        radius = 2 if hasHandle else 1.5
+        painter.setBrush(QColor(COLORS["track" if self.isEnabled() else "divider"]))
+        painter.drawRoundedRect(QRectF(self.inset, center - radius, span, 2 * radius), radius, radius)
         painter.setBrush(accent)
         if fill > 0:
-            painter.drawRoundedRect(QRectF(self.inset, center - 2, fill, 4), 2, 2)
-        if self.hasFocus():
-            painter.setPen(QPen(QColor(COLORS["ink"]), 1.25))
-        radius = 6 if self.hasFocus() or self.isSliderDown() else 5
-        painter.drawEllipse(QPointF(self.inset + fill, center), radius, radius)
+            painter.drawRoundedRect(QRectF(self.inset, center - radius, fill, 2 * radius), radius, radius)
+        if hasHandle:
+            if self.hasFocus():
+                painter.setPen(QPen(QColor(COLORS["text"]), 1.25))
+            painter.drawEllipse(QPointF(self.inset + fill, center), 5, 5)
         painter.end()
+
+    def enterEvent(self, event):
+        self._isHovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._isHovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ToolTip and self._isTimeline and self.duration:
+            value = self.value_at(event.pos().x()) / self.maximum()
+            QToolTip.showText(event.globalPos(), clock(value * self.duration), self)
+            return True
+        return super().event(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -261,11 +287,12 @@ class Panel(QFrame):
         self.filter_buttons = {}
         self.favorites = set()
         self.setObjectName("panel")
-        self.setMinimumWidth(310)
+        self.setMinimumWidth(300)
         app_layout = QVBoxLayout(self)
         app_layout.setContentsMargins(0, 0, 0, 0)
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
+        self.tabs.setUsesScrollButtons(False)
         self.tabs.addTab(self.display_page(), "弹幕设置")
         self.tabs.addTab(self.filter_page(), "屏蔽")
         self.tabs.addTab(self.list_page(), "弹幕列表")
@@ -279,8 +306,8 @@ class Panel(QFrame):
         body = QWidget()
         body.setObjectName("panelPage")
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(16, 10, 16, 16)
-        layout.setSpacing(9)
+        layout.setContentsMargins(16, 14, 16, 16)
+        layout.setSpacing(10)
         scroll.setWidget(body)
         return scroll, layout
 
@@ -295,6 +322,7 @@ class Panel(QFrame):
         row.addWidget(caption, 1)
         row.addWidget(reading)
         slider = ClickSlider(Qt.Orientation.Horizontal)
+        slider.setMinimumHeight(21)
         slider.setRange(minimum, maximum)
         slider.setPageStep(5 if maximum > 10 else 1)
         slider.setAccessibleName(title)
@@ -313,10 +341,11 @@ class Panel(QFrame):
         row = QHBoxLayout()
         caption = label(title)
         row.addWidget(caption, 1)
-        box = QComboBox()
+        box = PlayerComboBox()
         for text, value in choices:
             box.addItem(text, value)
         box.setAccessibleName(title)
+        box.setFixedWidth(112)
         box.currentIndexChanged.connect(lambda: self.changed.emit(key, box.currentData()))
         caption.setBuddy(box)
         self.controls[key] = box
@@ -333,7 +362,8 @@ class Panel(QFrame):
         widget.setSuffix(suffix)
         if zero:
             widget.setSpecialValueText(zero)
-        widget.setMinimumWidth(88)
+        widget.setFixedWidth(112)
+        widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
         widget.setAccessibleName(title)
         caption.setBuddy(widget)
         widget.valueChanged.connect(lambda value: self.changed.emit(key, value))
@@ -342,10 +372,10 @@ class Panel(QFrame):
         return row
 
     def check(self, key):
-        checkbox = QCheckBox(BOOLEAN[key])
-        checkbox.toggled.connect(lambda value: self.changed.emit(key, value))
-        self.controls[key] = checkbox
-        return checkbox
+        widget = checkbox(BOOLEAN[key])
+        widget.toggled.connect(lambda value: self.changed.emit(key, value))
+        self.controls[key] = widget
+        return widget
 
     def display_page(self):
         page, layout = self.scroll_page()
@@ -413,6 +443,8 @@ class Panel(QFrame):
         self.offset.setSingleStep(.25)
         self.offset.setDecimals(2)
         self.offset.setSuffix(" s")
+        self.offset.setFixedWidth(112)
+        self.offset.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.offset.setToolTip("正数使弹幕延后，负数使弹幕提前")
         self.offset.setAccessibleName("弹幕时间偏移")
         time_label.setBuddy(self.offset)
@@ -448,7 +480,7 @@ class Panel(QFrame):
         layout.addWidget(self.quality_source)
         layout.addWidget(label("自定义规则", "section"))
         row = QHBoxLayout()
-        self.rule_kind = QComboBox()
+        self.rule_kind = PlayerComboBox()
         for kind, title in RULE_LABELS.items():
             self.rule_kind.addItem(title, kind)
         self.rule_kind.setAccessibleName("规则类型")
@@ -505,12 +537,12 @@ class Panel(QFrame):
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.filter_list)
         layout.addWidget(self.search)
-        self.date_box = QComboBox()
+        self.date_box = PlayerComboBox()
         self.date_box.setAccessibleName("按发送日期查看")
         self.date_box.setToolTip("按文件中的发送日期切换列表和画面")
         self.date_box.addItem("全部发送日期", "")
         self.date_box.currentIndexChanged.connect(self.filter_list)
-        self.list_view = QComboBox()
+        self.list_view = PlayerComboBox()
         self.list_view.addItem("全部", "all")
         self.list_view.addItem("未屏蔽", "visible")
         self.list_view.addItem("已收藏", "saved")
@@ -548,7 +580,7 @@ class Panel(QFrame):
         self.list_status = label("载入弹幕后可查找或跳转。", "hint")
         layout.addWidget(self.list_status)
         bottom = QHBoxLayout()
-        self.follow = QCheckBox("跟随播放")
+        self.follow = checkbox("跟随播放")
         self.follow.setChecked(True)
         bottom.addWidget(self.follow)
         bottom.addStretch(1)

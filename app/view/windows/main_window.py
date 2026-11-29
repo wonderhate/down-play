@@ -14,7 +14,7 @@ from qfluentwidgets import (
     PushButton, ToolTipFilter, TransparentToolButton, qconfig,
 )
 from qfluentwidgets.common import qrouter
-from qfluentwidgets.common.style_sheet import updateStyleSheet
+from qfluentwidgets.common.style_sheet import setCustomStyleSheet, updateStyleSheet
 from qfluentwidgets.components.dialog_box.mask_dialog_base import MaskDialogBase
 
 from app.config.cfg import CloseMode, cfg
@@ -25,6 +25,7 @@ from app.services.task_draft import TaskDraft
 from app.i18n import toLocalizedError
 from app.models.task import TaskError, TaskOptions, TaskStatus
 from app.player.media import PLAYBACK_AVAILABLE
+from app.player.theme import CHROME_STYLE
 from app.services.port_listener import PortListener
 from app.signal_bus import signalBus
 from app.services.update_service import UpdateState
@@ -122,6 +123,7 @@ class MainWindow(MSFluentWindow):
         self._progressToast = None
         self._playerChromeMargins = None
         self._isPlayerMaximized = False
+        self._normalTitle = None
         self._draft = TaskDraft(self._coroutineRunner, self._featureService, self._taskService.add)
         self.searchEdit = SearchLineEdit(self.titleBar)
 
@@ -135,7 +137,21 @@ class MainWindow(MSFluentWindow):
         self.setMinimumSize(960, 540)
         if sys.platform == "darwin" and cfg.backgroundEffect.value != "None":
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.titleBar.hBoxLayout.insertSpacing(2, 6)
+        if PLAYBACK_AVAILABLE:
+            titleLayout = self.titleBar.hBoxLayout
+            for widget in (self.titleBar.iconLabel, self.titleBar.titleLabel):
+                titleLayout.removeWidget(widget)
+            while titleLayout.count() > 2:
+                titleLayout.takeAt(0)
+            self._normalTitle = QWidget(self.titleBar)
+            normalLayout = QHBoxLayout(self._normalTitle)
+            normalLayout.setContentsMargins(20, 0, 0, 0)
+            normalLayout.setSpacing(8)
+            normalLayout.addWidget(self.titleBar.iconLabel)
+            normalLayout.addWidget(self.titleBar.titleLabel)
+            titleLayout.insertWidget(0, self._normalTitle)
+        else:
+            self.titleBar.hBoxLayout.insertSpacing(2, 6)
         if sys.platform == "darwin":
             self.titleBar.hBoxLayout.insertSpacing(0, 60)
 
@@ -190,6 +206,12 @@ class MainWindow(MSFluentWindow):
         def createPlayer():
             player = PlayerPage(self)
             player.fullscreenRequested.connect(self._setPlayerFullscreen)
+            player.returnRequested.connect(self.showTasks)
+            titleLayout = self.titleBar.hBoxLayout
+            titleLayout.insertWidget(1, player.titleStart)
+            titleLayout.insertWidget(titleLayout.count() - 1, player.titleEnd)
+            player.titleStart.hide()
+            player.titleEnd.hide()
             return player
 
         self._showPage("PlayerPage", createPlayer)
@@ -212,7 +234,6 @@ class MainWindow(MSFluentWindow):
         elif self._playerChromeMargins is not None:
             self.hBoxLayout.setContentsMargins(self._playerChromeMargins)
             self._playerChromeMargins = None
-            self.navigationInterface.show()
             self.titleBar.show()
             if self._isPlayerMaximized:
                 self.showMaximized()
@@ -227,6 +248,17 @@ class MainWindow(MSFluentWindow):
             if not isPlayer and self._playerChromeMargins is not None:
                 self._setPlayerFullscreen(False)
             player.setActive(isPlayer)
+            self._setPlayerChrome(player, isPlayer)
+
+    def _setPlayerChrome(self, player, enabled: bool) -> None:
+        self.navigationInterface.setVisible(not enabled)
+        self._normalTitle.setVisible(not enabled)
+        player.titleStart.setVisible(enabled)
+        player.titleEnd.setVisible(enabled)
+        style = CHROME_STYLE if enabled else ""
+        setCustomStyleSheet(self.titleBar, style, style)
+        if enabled:
+            player.surface.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def showSettings(self) -> None:
         from app.view.pages.setting_page import SettingPage
@@ -610,7 +642,7 @@ class MainWindow(MSFluentWindow):
     def closeEvent(self, event) -> None:
         if event.spontaneous():
             event.ignore()
-            self._onCloseClicked()
+            QTimer.singleShot(0, self, self._onCloseClicked)
             return
         if self._playerChromeMargins is not None:
             self._setPlayerFullscreen(False)

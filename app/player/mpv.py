@@ -76,7 +76,7 @@ class MpvError(RuntimeError):
 
 
 class Mpv:
-    def __init__(self, window_id, *, software=False):
+    def __init__(self, window_id, *, software=False, frame_filter="scale=192:192:flags=fast_bilinear"):
         runtime = app_root() / "runtime"
         dll = Path(os.environ.get("DANMAKU_LIBMPV") or runtime / "libmpv-2.dll")
         if not dll.is_file():
@@ -123,7 +123,7 @@ class Mpv:
             if window_id is None:
                 options.update({
                     "vo": "null", "aid": "no", "hwdec": "no", "pause": "yes", "screenshot-sw": "yes",
-                    "vf": "lavfi=[scale=192:192:flags=fast_bilinear]", "vd-lavc-threads": "2",
+                    "vf": f"lavfi=[{frame_filter}]", "vd-lavc-threads": "2",
                     "vd-lavc-skiploopfilter": "all",
                 })
             else:
@@ -236,7 +236,17 @@ class Mpv:
             self.command("overlay-remove", 0, required=False)
             self.overlay_visible = False
 
-    def screenshot(self, width, height):
+    def waitForFrame(self):
+        deadline = monotonic() + 1.25
+        while monotonic() < deadline:
+            for event, payload in self.events(.05):
+                if event == 21:
+                    return True
+                if event == 7 and payload[0] == 4:
+                    raise MpvError(self.last_log or payload[1])
+        return False
+
+    def screenshot(self, width, height, aspect=Qt.AspectRatioMode.IgnoreAspectRatio):
         node = Node()
         result = self.dll.mpv_command_ret(
             self.handle, self.arguments(("screenshot-raw", "video", "rgba")), c.byref(node),
@@ -258,7 +268,7 @@ class Mpv:
                                 for index in range(rows + stride, -1, stride))
                 stride = source_width * 4
             frame = QImage(rgba, source_width, source_height, stride, QImage.Format.Format_RGBA8888)
-            return frame.scaled(width, height, Qt.AspectRatioMode.IgnoreAspectRatio,
+            return frame.scaled(width, height, aspect,
                                 Qt.TransformationMode.SmoothTransformation).copy()
         finally:
             self.dll.mpv_free_node_contents(c.byref(node))
@@ -276,16 +286,6 @@ class PortraitFrames:
             self.decoder.set("pause", paused)
             self.isPaused = paused
 
-    def waitForFrame(self):
-        deadline = monotonic() + 1.25
-        while monotonic() < deadline:
-            for event, payload in self.decoder.events(.05):
-                if event == 21:
-                    return True
-                if event == 7 and payload[0] == 4:
-                    raise MpvError(self.decoder.last_log or payload[1])
-        return False
-
     def capture(self, path, time, rate, paused):
         if self.decoder is None:
             self.decoder = Mpv(None)
@@ -293,7 +293,7 @@ class PortraitFrames:
         if path != self.path:
             self.setPaused(True)
             self.decoder.command("loadfile", str(path), "replace", 0, f"start={time:.6f}")
-            if not self.waitForFrame():
+            if not self.decoder.waitForFrame():
                 self.path = None
                 return QImage()
             self.path = path
@@ -302,7 +302,7 @@ class PortraitFrames:
             if position is not None and abs(position - time) > (.06 if paused else .22 * rate):
                 self.setPaused(True)
                 self.decoder.command("seek", f"{time:.6f}", "absolute+exact")
-                if not self.waitForFrame():
+                if not self.decoder.waitForFrame():
                     return QImage()
         frame = self.decoder.screenshot(192, 192)
         if rate != self.rate:

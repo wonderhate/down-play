@@ -7,6 +7,7 @@ class VideoSurface(QWidget):
     doubleClicked = Signal()
     menuRequested = Signal(object, object)
     wheelMoved = Signal(int)
+    visibilityChanged = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -20,6 +21,10 @@ class VideoSurface(QWidget):
         self.clickTimer = QTimer(self)
         self.clickTimer.setSingleShot(True)
         self.clickTimer.timeout.connect(self.clicked.emit)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.visibilityChanged.emit()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
