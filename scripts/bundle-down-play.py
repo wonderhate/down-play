@@ -26,6 +26,12 @@ def main() -> None:
         str(REPO / "Ghost-Downloader-3.py"),
     ])
     copyPacks(work / "DownPlay" / "features")
+    sidecar = REPO / "bin" / "allparse-server.exe"
+    if sidecar.is_file():
+        targetBin = work / "DownPlay" / "bin"
+        targetBin.mkdir(parents=True, exist_ok=True)
+        import shutil
+        shutil.copy2(sidecar, targetBin / sidecar.name)
 
 
 if __name__ == "__main__":

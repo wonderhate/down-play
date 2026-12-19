@@ -100,6 +100,7 @@ class TaskOptions:
     sourceUserAgent: str = ""
     subworkerCount: int = field(default_factory=lambda: cfg.preBlockNum.value)
     file: RemoteFile | None = None
+    parseEngine: str = "auto"
 
     @classmethod
     def fromOptions(cls, options: dict) -> TaskOptions:

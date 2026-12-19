@@ -226,6 +226,21 @@ class MainWindow(MSFluentWindow):
         self.showPlayer()
         self._pages["PlayerPage"].openPaths(paths)
 
+    def openMediaUrl(self, url: str, title: str = "", headers: dict | None = None) -> None:
+        if not PLAYBACK_AVAILABLE:
+            InfoBar.warning(
+                self.tr("播放器不可用"),
+                self.tr("当前环境缺少内置 mpv 播放内核"),
+                duration=4000,
+                position=InfoBarPosition.BOTTOM_RIGHT,
+                parent=self,
+            )
+            return
+        if self._draftDialog.isActive:
+            self._draftDialog.reject()
+        self.showPlayer()
+        self._pages["PlayerPage"].openUrl(url, title=title, headers=headers)
+
     def _setPlayerFullscreen(self, enabled: bool) -> None:
         player = self._pages.get("PlayerPage")
         if player is None or (enabled and self.stackedWidget.currentWidget() is not player):
@@ -388,10 +403,12 @@ class MainWindow(MSFluentWindow):
     @cached_property
     def _draftDialog(self) -> TaskDraftDialog:
         from app.view.dialogs.task_draft import TaskDraftDialog
-        return TaskDraftDialog(
+        dialog = TaskDraftDialog(
             self._draft, self._featureService, self._categoryService,
             parent=self,
         )
+        dialog.playRequested.connect(self.openMediaUrl)
+        return dialog
 
     def onPairRequested(self, request: PairRequest) -> None:
         content = self.tr(

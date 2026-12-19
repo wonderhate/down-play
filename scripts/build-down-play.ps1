@@ -25,7 +25,7 @@ try {
     uv sync --locked --group build --python 3.13
     if ($LASTEXITCODE -ne 0) { throw 'Could not install the locked Python dependencies.' }
     $python = Join-Path $project '.venv/Scripts/python.exe'
-    & $python -c 'import sys, sysconfig; sys.exit(int(sysconfig.get_platform() != "win-amd64"))'
+    'import sys, sysconfig; sys.exit(int(sysconfig.get_platform() != "win-amd64"))' | & $python -
     if ($LASTEXITCODE -ne 0) { throw 'The build requires Windows x64 Python.' }
     $version = & $python -c 'from app.config.constants import APP_VERSION; print(APP_VERSION)'
     if (-not $ReuseBinary) {
@@ -60,6 +60,15 @@ try {
     $bundleBin = Join-Path $binary 'bin'
     New-Item -ItemType Directory -Path $bundleRuntime, $bundleLicenses, $bundleBin -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $cliWork 'Release/ghd.exe') -Destination $bundleBin
+    $allparseBin = Join-Path $project 'bin/allparse-server.exe'
+    if (-not (Test-Path -LiteralPath $allparseBin -PathType Leaf)) {
+        & (Join-Path $PSScriptRoot 'build-allparse.ps1')
+    }
+    if (Test-Path -LiteralPath $allparseBin -PathType Leaf) {
+        Copy-Item -LiteralPath $allparseBin -Destination $bundleBin
+    } else {
+        throw 'Missing bin/allparse-server.exe sidecar binary.'
+    }
     foreach ($file in 'libmpv-2.dll', 'downplay-danmaku.dll', 'human_segmentation_pphumanseg_2023mar.onnx') {
         Copy-Item -LiteralPath (Join-Path $runtime $file) -Destination $bundleRuntime
     }
@@ -69,7 +78,7 @@ try {
     foreach ($file in 'README.md', 'LICENSE', 'THIRD_PARTY.md') {
         Copy-Item -LiteralPath (Join-Path $project $file) -Destination $binary
     }
-    $pythonLicense = & $python -c 'from pathlib import Path; from sys import base_prefix; print(Path(base_prefix) / "LICENSE.txt")'
+    $pythonLicense = 'from pathlib import Path; from sys import base_prefix; print(Path(base_prefix) / "LICENSE.txt")' | & $python -
     if (Test-Path -LiteralPath $pythonLicense -PathType Leaf) {
         Copy-Item -LiteralPath $pythonLicense -Destination (Join-Path $bundleLicenses 'Python-LICENSE.txt')
     }

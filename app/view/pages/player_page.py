@@ -50,6 +50,9 @@ class PlayerPage(QWidget):
         self._commentsJob = None
         self._mediaPrefs = {}
         self._mediaPath: Path | None = None
+        self._mediaUrl: str = ""
+        self._mediaTitle: str = ""
+        self._mediaHeaders: dict[str, str] = {}
         self._entryId = None
         self._startedEntryId = None
         self._loadRequest = 0
@@ -403,10 +406,54 @@ class PlayerPage(QWidget):
         if comments:
             self.attachComments(tuple(comments))
 
+    def openUrl(self, url: str, title: str = "", headers: dict[str, str] | None = None):
+        url = (url or "").strip()
+        if not url:
+            self._showFileStatus(self.tr("无效的视频流地址。"))
+            return
+        self._saveMedia()
+        self._mediaPath = None
+        self._mediaUrl = url
+        self._mediaTitle = (title or "").strip() or url
+        self._mediaHeaders = dict(headers or {})
+        self._mediaPrefs = {}
+        self._customFiles = ()
+        self._comments = []
+        self.panel.set_comments([])
+        self._ready = self._isAtEnd = self._isSeeking = False
+        self._loadRequest = 0
+        self._entryId = None
+        self._openDeadline = monotonic() + max(OPEN_TIMEOUT, 20.0)
+        self._restorePosition = False
+        self._userPaused = False
+        self._paused = True
+        self._duration = self._position = 0.0
+        self.progress.setActivity(())
+        self._setStatus(self.tr("在线视频直链播放"))
+        self.blankTitle.setText(self.tr("正在打开在线视频"))
+        self.blankText.setText(self._mediaTitle)
+        self.blankText.setToolTip(url)
+        self.stageLayout.setCurrentWidget(self.blank)
+        self._refreshTitle()
+        self._refreshQueueSelection()
+        self._refreshTransport()
+        self._clock.reset()
+        self._tickTimer.start(IDLE_TICK_MS)
+
+        if self._mpv is not None:
+            self._requestLoad()
+        elif self._openJob is None:
+            self._openJob = startMpvWork(
+                Mpv, int(self.surface.winId()), software=os.environ.get("DOWN_PLAY_SOFTWARE") == "1",
+            )
+
     def _play(self, path: Path):
         if not path.is_file():
             self._showFileStatus(self.tr("视频文件已移动或删除。"))
             return
+        self._mediaUrl = ""
+        self._mediaTitle = ""
+        self._mediaHeaders = {}
         if self._mediaPath == path and self._ready:
             if self._isAtEnd:
                 self.seek(0)
@@ -476,7 +523,28 @@ class PlayerPage(QWidget):
             self._overlay.portrait.reset()
             self._refreshOverlay()
             self._mpv.last_log = ""
-            self._loadRequest = self._mpv.loadAsync(str(self._mediaPath))
+            if self._mediaUrl:
+                ua = ""
+                referer = ""
+                extra: list[str] = []
+                for k, v in self._mediaHeaders.items():
+                    lk = k.lower()
+                    if lk == "user-agent":
+                        ua = v
+                    elif lk == "referer":
+                        referer = v
+                    elif v:
+                        extra.append(f"{k}: {v}")
+                self._mpv.set("user-agent", ua, required=False)
+                self._mpv.set("referrer", referer, required=False)
+                self._mpv.set("http-header-fields", ",".join(extra), required=False)
+                target = self._mediaUrl
+            else:
+                self._mpv.set("user-agent", "", required=False)
+                self._mpv.set("referrer", "", required=False)
+                self._mpv.set("http-header-fields", "", required=False)
+                target = str(self._mediaPath)
+            self._loadRequest = self._mpv.loadAsync(target)
             self._mpv.setAsync("pause", not self._isActive)
         except MpvError as error:
             self._showError(str(error))
@@ -645,7 +713,7 @@ class PlayerPage(QWidget):
         if interval != self._tickTimer.interval():
             self._tickTimer.setInterval(interval)
         time = self._clock.sample(self._position, now, self._rate, fps, playing)
-        if visible and not seeking:
+        if visible and not seeking and self._mediaPath is not None:
             self._overlay.render(self._mediaPath, time, self._rate, not playing, self.settings,
                                  self.surface.devicePixelRatioF())
         else:
@@ -844,15 +912,21 @@ class PlayerPage(QWidget):
         ))
 
     def _refreshTitle(self):
-        hasMedia = self._mediaPath is not None
+        hasMedia = self._mediaPath is not None or bool(self._mediaUrl)
         self.queueHeader.setVisible(hasMedia)
         self.queueDivider.setVisible(hasMedia)
-        if hasMedia:
+        if self._mediaPath is not None:
             self.mediaTitle.setCaption(self._mediaPath.name, str(self._mediaPath))
+            self._refreshMediaDetails()
+        elif self._mediaUrl:
+            self.mediaTitle.setCaption(self._mediaTitle or self._mediaUrl, self._mediaUrl)
             self._refreshMediaDetails()
 
     def _refreshMediaDetails(self):
-        parts = [self._mediaPath.suffix.lstrip(".").upper()]
+        if self._mediaPath is not None:
+            parts = [self._mediaPath.suffix.lstrip(".").upper()]
+        else:
+            parts = ["STREAM"]
         if self._duration:
             parts.append(clock(self._duration))
         self.mediaDetails.setText("    ".join(parts))

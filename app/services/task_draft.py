@@ -125,6 +125,16 @@ class TaskDraft:
     def refreshFailed(self) -> None:
         self._resubmit([item for item in self._items if item.error is not None])
 
+    def reparseAll(self) -> None:
+        for item in self._items:
+            if item.parseId:
+                self._coroutineRunner.cancel(item.parseId)
+                item.parseId = ""
+            item.task = None
+            item.error = None
+        if self._items:
+            self._resubmit(list(self._items))
+
     def _resubmit(self, items: list[DraftItem]) -> None:
         for item in items:
             self._submit(item)

@@ -289,6 +289,14 @@ def copyPacks(targetRoot: Path | None = None) -> None:
 
     print(f"Copied feature packs to {targetRoot}: {[p.name for p in packs]}")
 
+    sidecarName = "allparse-server.exe" if sys.platform == "win32" else "allparse-server"
+    sidecarSrc = REPO / "bin" / sidecarName
+    if sidecarSrc.is_file():
+        binDir = targetRoot.parent / "bin"
+        binDir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sidecarSrc, binDir / sidecarName)
+        print(f"Copied ALLParse sidecar to {binDir / sidecarName}")
+
 
 def patchInfoPlist() -> None:
     appBundle = Path("dist") / "Ghost-Downloader-3.app"

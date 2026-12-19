@@ -108,6 +108,10 @@ class FeatureService:
 
     async def _parse(self, options: TaskOptions) -> Task:
         options = toPresetOptions(options)
+        allparsePack = self._packByPackId.get("allparse")
+        if allparsePack is not None:
+            from allparse_pack.url_router import route_parse
+            return await route_parse(options, self._parsers, allparsePack)
         matched = [parser for parser in self._parsers if matchParser(parser, options)]
         if not matched:
             raise TaskError("不支持该链接")
@@ -121,7 +125,11 @@ class FeatureService:
         return await matched[-1].parse(options)
 
     def match(self, url: str) -> bool:
-        options = TaskOptions(url=url)
+        candidate = url
+        if "allparse" in self._packByPackId:
+            from allparse_pack.allparse_client import extract_url
+            candidate = extract_url(url) or url
+        options = TaskOptions(url=candidate)
         return any(matchParser(parser, options) for parser in self._parsers)
 
     def matchPassive(self, url: str) -> bool:

@@ -3,13 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QTextCursor, QTextOption
 from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QHBoxLayout, QSizePolicy, QVBoxLayout
 from qframelesswindow import FramelessDialog
 from qfluentwidgets import (
-    FluentIcon, FluentStyleSheet, FluentTitleBar,
-    IndeterminateProgressBar, InfoBar, InfoBarIcon, InfoBarPosition,
+    ComboBox, FluentIcon, FluentStyleSheet, FluentTitleBar,
+    IndeterminateProgressBar, IndeterminateProgressRing, InfoBar, InfoBarIcon, InfoBarPosition,
     MessageBoxBase, PrimarySplitPushButton, PushButton, SubtitleLabel,
     ToolTipFilter,
 )
@@ -74,6 +74,7 @@ class StandaloneWrapper(FramelessDialog):
 
 
 class TaskDraftDialog(MessageBoxBase):
+    playRequested = Signal(str, str, dict)
 
     def __init__(self, draft: TaskDraft, featureService, categoryService, parent=None):
         super().__init__(parent)
@@ -90,6 +91,8 @@ class TaskDraftDialog(MessageBoxBase):
         self.titleLabel = SubtitleLabel(self.tr("添加任务"), self)
         self.urlEdit = AutoSizingEdit(self)
         self.progressBar = IndeterminateProgressBar(self)
+        self.progressRing = IndeterminateProgressRing(self)
+        self.engineCombo = ComboBox(self)
         self.draftGroup = DraftCardGroup(self)
         self.optionGroup = OptionCardGroup(self)
         self.batchButton = PushButton(FluentIcon.COPY, self.tr("批量添加"), self)
@@ -107,9 +110,20 @@ class TaskDraftDialog(MessageBoxBase):
     def _initWidget(self) -> None:
         self.hide()
         self.widget.setFixedWidth(700)
-        self.urlEdit.setPlaceholderText(self.tr("添加多个下载链接时，请确保每行只有一个下载链接"))
+        self.urlEdit.setPlaceholderText(
+            self.tr("支持直接粘贴抖音、小红书等分享口令；添加多个链接时请每行一个")
+        )
         self.urlEdit.setWordWrapMode(QTextOption.WrapMode.NoWrap)
         self.progressBar.hide()
+        self.progressRing.setFixedSize(16, 16)
+        self.progressRing.setStrokeWidth(2)
+        self.progressRing.hide()
+        self.engineCombo.addItem(self.tr("自动（推荐）"), userData="auto")
+        self.engineCombo.addItem(self.tr("原生引擎"), userData="native")
+        self.engineCombo.addItem(self.tr("ALLParse"), userData="allparse")
+        self.engineCombo.setCurrentIndex(0)
+        self.engineCombo.setToolTip(self.tr("选择链接解析引擎"))
+        self.engineCombo.installEventFilter(ToolTipFilter(self.engineCombo))
         self._fileTypes = self._featureService.fileTypes()
         self.importButton.setVisible(bool(self._fileTypes))
 
@@ -132,7 +146,10 @@ class TaskDraftDialog(MessageBoxBase):
 
     def _initLayout(self) -> None:
         self.headerLayout.addWidget(self.titleLabel)
+        self.headerLayout.addSpacing(8)
+        self.headerLayout.addWidget(self.progressRing)
         self.headerLayout.addStretch(1)
+        self.headerLayout.addWidget(self.engineCombo)
         self.headerLayout.addWidget(self.batchButton)
         self.headerLayout.addWidget(self.importButton)
         self.viewLayout.addLayout(self.headerLayout)
@@ -146,9 +163,10 @@ class TaskDraftDialog(MessageBoxBase):
         self._parseTimer.timeout.connect(self._onParseNeeded)
         self.urlEdit.textChanged.connect(self._parseTimer.start)
 
-        self._draft.parsingBusyChanged.connect(self.progressBar.setVisible, owner=self)
+        self._draft.parsingBusyChanged.connect(self._onParsingBusyChanged, owner=self)
         self._draft.parseSucceeded.connect(self._onParseSucceeded, owner=self)
         self._draft.parseFailed.connect(self._onParseFailed, owner=self)
+        self.engineCombo.currentIndexChanged.connect(self._onEngineChanged)
         self.draftGroup.refreshRequested.connect(self._draft.refreshFailed)
         self._draft.itemsChanged.connect(self._onItemsChanged, owner=self)
         self._draft.itemsCleared.connect(self._onCleared, owner=self)
@@ -157,7 +175,7 @@ class TaskDraftDialog(MessageBoxBase):
         self.downloadButton.dropDownClicked.connect(lambda: self._accept(autoStart=False))
         self.batchButton.clicked.connect(self._onBatchClicked)
         self.importButton.clicked.connect(self._onImportClicked)
-        if clipboard := QApplication.instance().clipboardListener:
+        if clipboard := getattr(QApplication.instance(), "clipboardListener", None):
             clipboard.textReady.connect(self._onClipboardTextReady)
 
     def showStandalone(self) -> None:
@@ -306,14 +324,30 @@ class TaskDraftDialog(MessageBoxBase):
         if self.validate():
             self.done(QDialog.DialogCode.Accepted, autoStart=autoStart)
 
+    def _onParsingBusyChanged(self, isBusy: bool) -> None:
+        self.progressBar.setVisible(isBusy)
+        self.progressRing.setVisible(isBusy)
+
+    def _onEngineChanged(self, _index: int) -> None:
+        self._draft.setBaseOptions(self._currentOptions())
+        if self._urls():
+            self._draft.reparseAll()
+
+    def _currentOptions(self) -> dict:
+        options = self.optionGroup.options()
+        options["parseEngine"] = self.engineCombo.currentData() or "auto"
+        return options
+
     def _onParseNeeded(self) -> None:
-        self._draft.setBaseOptions(self.optionGroup.options())
+        self._draft.setBaseOptions(self._currentOptions())
         self._draft.setUrls(self._urls())
 
     def _onParseSucceeded(self, url: str, task: Task) -> None:
         card = self._featureService.draftCard(task, self.draftGroup)
         card.categoryPicked.connect(lambda cid: self._draft.setUrlCategory(url, cid))
         card.editRequested.connect(lambda u=url: self._onEditRequested(u))
+        if hasattr(card, "playRequested"):
+            card.playRequested.connect(self.playRequested.emit)
         self.draftGroup.addCard(url, card)
         self._refreshStats()
 
@@ -330,10 +364,20 @@ class TaskDraftDialog(MessageBoxBase):
     def _onParseFailed(self, url: str, error: TaskError) -> None:
         if url not in self._urls():
             self.urlEdit.appendPlainText(url)
-        card = FailedDraftCard(url, toLocalizedError(error), self.draftGroup)
+        reason = toLocalizedError(error)
+        card = FailedDraftCard(url, reason, self.draftGroup)
         card.refreshRequested.connect(lambda: self._draft.refresh(url))
         self.draftGroup.addCard(url, card)
         self._refreshStats()
+        if self.isActive:
+            parent = self._standaloneWrapper if self._isStandalone else self
+            InfoBar.error(
+                self.tr("解析失败"),
+                reason,
+                duration=5000,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=parent,
+            )
 
     def _showAddError(self, tasks: list[Task], error: TaskError) -> None:
         bar = InfoBar(
@@ -379,7 +423,22 @@ class TaskDraftDialog(MessageBoxBase):
         text = self.urlEdit.toPlainText()
         if not text:
             return []
-        return [line.strip() for line in text.splitlines() if line.strip()]
+        try:
+            from allparse_pack.allparse_client import extract_url
+        except Exception:
+            extract_url = None
+        urls: list[str] = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if extract_url is not None and not line.lower().startswith(("http://", "https://", "magnet:", "ed2k:", "ftp://", "ftps://", "file://")):
+                extracted = extract_url(line)
+                if extracted:
+                    line = extracted
+            if line not in urls:
+                urls.append(line)
+        return urls
 
     def _requestClipboard(self) -> None:
         clipboard = QApplication.instance().clipboardListener
